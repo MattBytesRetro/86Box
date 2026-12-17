@@ -25983,7 +25983,7 @@ const machine_t machines[] = {
         .snd_device               = NULL,
         .net_device               = NULL,
         .aliases                  = { "" }
-    },,
+    },
     /* Initial Sony P2B-AE model; PCI routing follows P3B-F pending a verified dump. */
     {
         .name              = "[i440BX] Sony VAIO / ASUS P2B-AE",
@@ -26031,7 +26031,8 @@ const machine_t machines[] = {
         .snd_device               = &vortex2_device,
         .net_device               = NULL,
         .aliases                  = { "Sony VAIO P2B-AE", "" }
-    },    /* Has a National Semiconductor PC87309 Super I/O with on-chip KBC, which has one of these
+    },
+    /* Has a National Semiconductor PC87309 Super I/O with on-chip KBC, which has one of these
        firmwares: AMI '5' MegaKey, Phoenix MultiKey/42 1.37, or Phoenix MultiKey/42i 4.16. */
     {
         .name              = "[i440BX] Dell OptiPlex GX1",
