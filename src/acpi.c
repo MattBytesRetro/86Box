@@ -1365,12 +1365,27 @@ acpi_reg_write_common_regs(UNUSED(int size), uint16_t addr, uint8_t val, void *p
                 acpi_log("ACPI suspend type %d flags %02X\n", (val >> 2) & 7, sus_typ);
 
                 if (sus_typ & SUS_POWER_OFF) {
-                    /* Soft power off. */
-                    pclog("P2BAE_DIAG: ACPI PMCNTRL SLP_EN triggered soft power-off (type=%d, flags=%02X).\n",
-                          (val >> 2) & 7, sus_typ);
+                    /* Soft power off. Record the inputs the Sony BIOS sees. */
+                    pclog("P2BAE_DIAG: ACPI S5 request (type=%d flags=%02X val=%02X "
+                          "old_pmcntrl=%04X pmsts=%04X gpi=%02X/%02X/%02X in_smm=%d).\n",
+                          (val >> 2) & 7, sus_typ, val, dev->regs.pmcntrl,
+                          dev->regs.pmsts, dev->regs.gpireg[0],
+                          dev->regs.gpireg[1], dev->regs.gpireg[2], in_smm);
                     fflush(NULL);
-                    plat_power_off();
-                    return;
+
+                    /* Diagnostic experiment ONLY: skip the first S5 request on
+                       the Sony P2B-AE to see whether POST proceeds. Do not
+                       change power-off behavior on any other motherboard. */
+                    static int p2bae_ignored_first_s5 = 0;
+                    if ((machines[machine].init == machine_at_p2bae_init) &&
+                        !p2bae_ignored_first_s5) {
+                        p2bae_ignored_first_s5 = 1;
+                        pclog("P2BAE_DIAG: TEST ONLY: ignoring first Sony S5 request; BIOS continues.\n");
+                        fflush(NULL);
+                    } else {
+                        plat_power_off();
+                        return;
+                    }
                 }
 
                 if (sus_typ & SUS_SUSPEND) {
