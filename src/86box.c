@@ -1556,7 +1556,7 @@ usage:
             return 0;
         }
 
-        if (machine_get_internal_name(machine) && !strcmp(machine_get_internal_name(machine), "p2bae")) {
+        if (machine_get_internal_name() && !strcmp(machine_get_internal_name(), "p2bae")) {
             pclog("P2BAE_DIAG: config_load succeeded; entering VM initialization.\n");
             fflush(stdlog);
         }
