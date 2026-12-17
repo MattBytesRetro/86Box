@@ -1373,19 +1373,10 @@ acpi_reg_write_common_regs(UNUSED(int size), uint16_t addr, uint8_t val, void *p
                           dev->regs.gpireg[1], dev->regs.gpireg[2], in_smm);
                     fflush(NULL);
 
-                    /* Diagnostic experiment ONLY: skip the first S5 request on
-                       the Sony P2B-AE to see whether POST proceeds. Do not
-                       change power-off behavior on any other motherboard. */
-                    static int p2bae_ignored_first_s5 = 0;
-                    if ((machines[machine].init == machine_at_p2bae_init) &&
-                        !p2bae_ignored_first_s5) {
-                        p2bae_ignored_first_s5 = 1;
-                        pclog("P2BAE_DIAG: TEST ONLY: ignoring first Sony S5 request; BIOS continues.\n");
-                        fflush(NULL);
-                    } else {
-                        plat_power_off();
-                        return;
-                    }
+                    /* Honor firmware shutdown requests normally. The earlier
+                       one-shot Sony S5 bypass was diagnostic only. */
+                    plat_power_off();
+                    return;
                 }
 
                 if (sus_typ & SUS_SUSPEND) {
