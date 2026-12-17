@@ -1596,6 +1596,10 @@ extern const device_t  p3bf_device;
 #endif
 extern int             machine_at_p3bf_init(const machine_t *);
 #ifdef EMU_DEVICE_H
+extern const device_t  p2bae_device;
+#endif
+extern int             machine_at_p2bae_init(const machine_t *);
+#ifdef EMU_DEVICE_H
 extern const device_t  optiplexgx1_device;
 #endif
 extern int             machine_at_optiplexgx1_init(const machine_t *);
