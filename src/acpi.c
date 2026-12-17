@@ -1366,6 +1366,9 @@ acpi_reg_write_common_regs(UNUSED(int size), uint16_t addr, uint8_t val, void *p
 
                 if (sus_typ & SUS_POWER_OFF) {
                     /* Soft power off. */
+                    pclog("P2BAE_DIAG: ACPI PMCNTRL SLP_EN triggered soft power-off (type=%d, flags=%02X).\n",
+                          (val >> 2) & 7, sus_typ);
+                    fflush(NULL);
                     plat_power_off();
                     return;
                 }
@@ -2960,6 +2963,8 @@ acpi_pwrbtn_override(acpi_t *dev)
     acpi_update_irq(dev);
 
     acpi_log("ACPI: power button override, soft off\n");
+    pclog("P2BAE_DIAG: ACPI power-button override triggered soft power-off.\n");
+    fflush(NULL);
     plat_power_off();
     return 1;
 }

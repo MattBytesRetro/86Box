@@ -479,6 +479,8 @@ main_thread_fn()
 #endif
     plat_set_thread_name(nullptr, "main_thread");
     runctl_thread_run_loop(nullptr);
+    pclog("P2BAE_DIAG: CPU run loop returned; stopping Qt application.\n");
+    fflush(NULL);
 
     cpu_thread_running = false;
     QTimer::singleShot(0, QApplication::instance(), []() { QApplication::processEvents(); QApplication::instance()->quit(); });
@@ -833,6 +835,8 @@ main(int argc, char *argv[])
         plat_set_thread_name(nullptr, "qt_thread");
 
         pc_reset_hard_init();
+        pclog("P2BAE_DIAG: pc_reset_hard_init() completed; starting CPU execution.\n");
+        fflush(NULL);
         main_window->updateMouseStrings();
 
         /* The VNC renderer starts paused until a client connects. */
@@ -847,6 +851,8 @@ main(int argc, char *argv[])
     });
 
     const auto ret = app.exec();
+    pclog("P2BAE_DIAG: Qt application event loop returned code %d.\n", ret);
+    fflush(NULL);
     runctl_request_stop();
     main_thread->join();
     pc_close(nullptr);

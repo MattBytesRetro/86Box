@@ -1276,6 +1276,8 @@ MainWindow::closeEvent(QCloseEvent *event)
         config_save();
     }
 
+    pclog("P2BAE_DIAG: MainWindow::closeEvent accepted; shutting down VM window.\n");
+    fflush(NULL);
     qt_nvr_save();
     runctl_request_stop();
     event->accept();

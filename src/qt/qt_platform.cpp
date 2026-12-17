@@ -942,6 +942,8 @@ ui_notify(int what)
 void
 plat_power_off(void)
 {
+    pclog("P2BAE_DIAG: plat_power_off() invoked; guest/device requested software shutdown.\n");
+    fflush(NULL);
     plat_mouse_capture(0);
     plat_clean_up();
     confirm_exit_cmdl = 0;
