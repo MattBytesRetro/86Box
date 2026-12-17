@@ -2427,8 +2427,14 @@ machine_at_p2bae_init(const machine_t *model)
     uint8_t     enable_hwm;
     const char *fn;
 
-    if (!device_available(model->device))
+    pclog("P2BAE_DIAG: entered machine_at_p2bae_init.\n");
+    fflush(stdlog);
+
+    if (!device_available(model->device)) {
+        pclog("P2BAE_DIAG: motherboard device/BIOS unavailable; aborting.\n");
+        fflush(stdlog);
         return ret;
+    }
 
     device_context(model->device);
     fn  = device_get_bios_file(machine_get_device(machine), device_get_config_bios("bios"), 0);
@@ -2436,10 +2442,18 @@ machine_at_p2bae_init(const machine_t *model)
     enable_hwm = machine_get_config_int("enable_hwm");
     device_context_restore();
 
+    pclog("P2BAE_DIAG: BIOS load returned %d; hardware monitor=%d; bios_only=%d.\n",
+          ret, enable_hwm, bios_only);
+    fflush(stdlog);
+
     if (bios_only || !ret)
         return ret;
 
+    pclog("P2BAE_DIAG: before machine_at_common_init.\n");
+    fflush(stdlog);
     machine_at_common_init(model);
+    pclog("P2BAE_DIAG: after machine_at_common_init; starting PCI setup.\n");
+    fflush(stdlog);
 
     /* Sony BIOS $PIR table slots; the extracted table checksum needs validation. */
     pci_init(PCI_CONFIG_TYPE_1);
@@ -2452,14 +2466,26 @@ machine_at_p2bae_init(const machine_t *model)
     pci_register_slot(0x0B, PCI_CARD_NORMAL,      2, 3, 4, 1);
     pci_register_slot(0x01, PCI_CARD_AGPBRIDGE,   1, 2, 3, 4);
 
+    pclog("P2BAE_DIAG: before i440bx/piix4e device_add.\n");
+    fflush(stdlog);
     device_add(&i440bx_device);
     device_add(&piix4e_device);
+    pclog("P2BAE_DIAG: after i440bx/piix4e device_add.\n");
+    fflush(stdlog);
     /* W83977EF and two SDRAM DIMMs match the P3B-1394 hardware.
        The 39SF020 flash vendor is still provisional (2-Mbit capacity confirmed).
        PANSWOUT# -> PIIX4E PWRBTN# follows the related ASUS P2B-LS. */
+    pclog("P2BAE_DIAG: before W83977EF Super I/O.\n");
+    fflush(stdlog);
     device_add_params(&w83977_device, (void *) (W83977EF | W83977_AMI | W83977_NO_NVR | W83977_PANSWOUT_PWRBTN));
+    pclog("P2BAE_DIAG: before 39SF020 flash.\n");
+    fflush(stdlog);
     device_add(&sst_flash_39sf020_device);
+    pclog("P2BAE_DIAG: before SDRAM SPD registration.\n");
+    fflush(stdlog);
     spd_register(SPD_TYPE_SDRAM, 0x3, 256);
+    pclog("P2BAE_DIAG: after SDRAM SPD registration.\n");
+    fflush(stdlog);
 
     /* The real P3B-1394 has an ASUS AS99127F hardware monitor.
        Leave it off for initial POST bisect; enable via machine settings. */
@@ -2468,9 +2494,14 @@ machine_at_p2bae_init(const machine_t *model)
         hwm_values.voltages[4] = hwm_values.voltages[5];
     }
 
-    if (sound_card_current[0] == SOUND_INTERNAL)
+    if (sound_card_current[0] == SOUND_INTERNAL) {
+        pclog("P2BAE_DIAG: initializing onboard Vortex2.\n");
+        fflush(stdlog);
         device_add(machine_get_snd_device(machine));
+    }
 
+    pclog("P2BAE_DIAG: motherboard device initialization completed.\n");
+    fflush(stdlog);
     return ret;
 }
 

@@ -1550,8 +1550,16 @@ usage:
            Load the configuration file; the user may choose not to, for a
            machine this build does not have, and then nothing is saved.
          */
-        if (!config_load())
+        if (!config_load()) {
+            pclog("P2BAE_DIAG: config_load returned 0; VM initialization cancelled before BIOS.\n");
+            fflush(stdlog);
             return 0;
+        }
+
+        if (machine_get_internal_name(machine) && !strcmp(machine_get_internal_name(machine), "p2bae")) {
+            pclog("P2BAE_DIAG: config_load succeeded; entering VM initialization.\n");
+            fflush(stdlog);
+        }
 
         /*
            Clear the CMOS and/or BIOS flash file, if we were started with
