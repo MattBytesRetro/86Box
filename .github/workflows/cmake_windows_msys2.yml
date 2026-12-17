@@ -10,6 +10,9 @@ name: CMake (Windows)
 on:
 
   push:
+    # Dedicated x64/cached workflow takes over on the P2B-AE test branch.
+    branches-ignore:
+      - sony-p2bae-test
     paths:
       - src/**
       - cmake/**
