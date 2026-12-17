@@ -21,6 +21,7 @@
 #include <86box/mem.h>
 #include <86box/io.h>
 #include <86box/rom.h>
+#include <86box/nvr.h>
 #include <86box/device.h>
 #include <86box/pci.h>
 #include <86box/chipset.h>
@@ -2471,6 +2472,21 @@ machine_at_p2bae_init(const machine_t *model)
     device_add(&i440bx_device);
     device_add(&piix4e_device);
     pclog("P2BAE_DIAG: after i440bx/piix4e device_add.\n");
+    fflush(NULL);
+
+    /* The Sony Award BIOS requests S5 on an erased first-boot CMOS. Seed
+       factory Setup Defaults only for a brand-new VM. Existing CMOS and RTC
+       settings remain untouched. The default image is deliberately generic
+       and contains no machine-specific date/time or network EEPROM data. */
+    nvr_t *sony_nvr = device_get_priv(&nvr_at_device);
+    if (sony_nvr == NULL) {
+        pclog("P2BAE_DIAG: PIIX4E CMOS unavailable; cannot initialize defaults.\n");
+    } else if (sony_nvr->is_new) {
+        int loaded = nvr_load_default(sony_nvr, "roms/machines/p2bae/default.nvr");
+        pclog("P2BAE_DIAG: fresh CMOS; factory defaults loaded=%d.\n", loaded);
+    } else {
+        pclog("P2BAE_DIAG: existing CMOS preserved; factory defaults not loaded.\n");
+    }
     fflush(NULL);
     /* W83977EF and two SDRAM DIMMs match the P3B-1394 hardware.
        The 39SF020 flash vendor is still provisional (2-Mbit capacity confirmed).
