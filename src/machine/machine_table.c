@@ -25888,7 +25888,7 @@ const machine_t machines[] = {
     },
     /* Sony VAIO OEM ASUS P2B-AE; Super I/O and memory limits provisional. */
     {
-        .name              = "[i440BX] Sony VAIO / ASUS P2B-AE",
+        .name              = "[i440BX] Sony VAIO / ASUS P2B-AE (P3B-1394)",
         .internal_name     = "p2bae",
         .type              = MACHINE_TYPE_SLOT1,
         .chipset           = MACHINE_CHIPSET_INTEL_440BX,

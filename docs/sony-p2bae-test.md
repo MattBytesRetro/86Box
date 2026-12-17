@@ -1,43 +1,43 @@
-# Sony VAIO / ASUS P2B-AE (experimental)
+# Sony VAIO ASUS P2B-AE / P3B-1394: POST diagnostics (revision 2)
 
-This branch adds a **compile/test-only** motherboard definition for the Sony VAIO PCV-R family (ASUS P2B-AE). It has **not** been tested to boot or POST. It deliberately does **not** emulate the onboard IEEE 1394/FireWire controller.
+Test branch: `MattBytesRetro/86Box:sony-p2bae-test` (not an upstream pull request).
 
-## BIOS to install
+## Hardware references
 
-86Box expects the unmodified Sony Award BIOS image at:
+The ASUS P2B-AE is the Sony VAIO OEM implementation of the retail ASUS P3B-1394. Hardware identity and the ASUS P3B-1394 board manual confirm the baseline:
 
-    roms/machines/p2bae/3005u.bin
+* Intel 440BX northbridge and PIIX4E southbridge.
+* Winbond W83977EF-AM Super I/O; Sony's existing board code now uses the PANSWOUT->PWRBTN wiring also used on ASUS P2B-LS. The wiring is an inference, not board-verified.
+* Two SDRAM DIMM sockets, up to 512 MB total.
+* Intel AGP plus three PCI expansion slots.
+* Onboard Aureal AU8830 Vortex 2 audio (Sony board). Select **Internal** sound in the VM to emulate it.
+* ASUS AS99127F hardware monitor (present on the real board; can be toggled for debugging).
+* 2-Mbit programmable flash; exact SST 39SF020 vendor/model remains provisional.
+* Onboard Texas Instruments IEEE 1394 controller intentionally not emulated.
 
-* Size: 262,144 bytes
-* SHA-256: 91301194a1f0f07e71c5655a0bfec681cf39ff7aba85cf273a60bbc4ff5aa942
-* Version: Sony 3005U, 2000-10-03
-* Source: extracted from Sony BIO05UXP.EXE updater
+ASUS manual: https://dlcdnets.asus.com/pub/ASUS/mb/slot1/440bx/p3b-1394/1394-202.pdf
 
-The ROM is not included in the 86Box source repository. Place it in the **ROMs repository** under the path above, or copy it into the active ROM installation. The original user-supplied BIOS remains in the conversation's research kit.
+86Box original request: https://github.com/86Box/86Box/issues/2206
 
-## Emulated candidates
+## BIOS
 
-* Intel 440BX + PIIX4E
-* Winbond W83977EF Super I/O (provisional)
-* SST 39SF020 flash (provisional)
-* ASUS AS99127F hardware monitor (provisional)
-* Two SDRAM DIMM slots (provisional)
-* Aureal Vortex 2 onboard sound (select **Internal** under Sound)
-* AGP + three generic PCI slots; no FireWire
+Install `3005u.bin` as `roms/machines/p2bae/3005u.bin` in your active 86Box ROM directory.
+Size: 262,144 bytes.
+SHA-256: `91301194a1f0f07e71c5655a0bfec681cf39ff7aba85cf273a60bbc4ff5aa942`.
+ROMs testing branch: https://github.com/MattBytesRetro/roms/tree/sony-p2bae-test/machines/p2bae
 
-PCI assignments follow the candidate Award $PIR table found inside the image: Northbridge 0, AGP 1, Southbridge 4, sound 5, conventional PCI 9/10/11. Note: the raw extracted $PIR table did not pass checksum validation; test runtime IRQ routing before claiming accuracy.
+## Crash reproduction and test plan
 
-## Test plan
+Original test on 86Box 7.0: black screen, POST status `C1 C0`, then the entire emulator process crashes. This is a reproducible observation reported by the tester; the root cause is **not yet known**. Award C1 is associated with RAM sizing and C0 with early chipset initialization. A POST code does not identify the crashing host function.
 
-1. Ensure the ROM matches the expected SHA-256 and is installed in the active ROM path.
-2. Build this branch of 86Box, with its matching assets and ROMs.
-3. Create a machine using **[i440BX] Sony VAIO / ASUS P2B-AE** and start with a conservative Pentium II and 64-128 MiB SDRAM.
-4. Check POST (or log failures), CMOS setup, IDE boot, SDRAM SPD, ACPI and IRQ routing.
-5. Select **Internal** sound and test Aureal Vortex 2 in a guest.
-6. Capture logs/screenshots; revise PIRQ, Super I/O, flash and clock selections based on observed behavior.
+Revision 2 fixes a header declaration that was incorrectly inside `#ifdef EMU_DEVICE_H`; adopts P2B-LS-style Winbond power-button wiring; and exposes the ASUS hardware monitor as an **optional checkbox, off by default** to isolate a possible early-POST failure.
 
-Do not submit this as a production-ready upstream PR or assert support for PCV-R538DS based solely on the PCV-R522DS updater. 
+Start a **new 86Box virtual machine** (or back up any existing one) with Pentium II 350 MHz, 64 MB RAM, PCI video, no sound, network, or disks. Use the board's default hardware-monitor checkbox (off). Check whether POST progresses beyond C1/C0. Next enable the hardware monitor; finally select Internal Vortex 2 sound. Try each option independently to locate a trigger.
 
-## AI assistance disclosure
+If **the 86Box program itself exits/crashes again**, collect `86box.log` (and preferably a crash dump/stack trace) and report the CPU, RAM, video, sound, settings, and the last POST code. Do not assume the previous hardware-monitor choice was the cause.
 
-Initial implementation and firmware analysis were prepared with assistance from OpenAI ChatGPT. The code has not been built or runtime-tested by the assistant.
+PCI routes 0x01 AGP, 0x04 PIIX4E, 0x05 onboard sound, and 0x09-0x0B conventional PCI follow preliminary decoding of the Sony BIOS `$PIR` table. The raw extracted `$PIR` table had a nonvalid checksum, so these assignments remain tentative.
+
+## Provenance and testing
+
+Initial source and firmware analysis were assisted by OpenAI ChatGPT. The contributor installed the BIOS, tried a launch, and reported a full application crash at C1/C0. The revised source has not yet passed runtime/POST testing; compilation is not evidence of a functional board.

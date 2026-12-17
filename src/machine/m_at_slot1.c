@@ -2366,7 +2366,7 @@ machine_at_p2bls_init(const machine_t *model)
     return ret;
 }
 
-/* Sony VAIO PCV-R series / ASUS P2B-AE (initial, untested implementation). */
+/* Sony VAIO PCV-R / ASUS P2B-AE (P3B-1394 OEM variant); experimental. */
 static const device_config_t p2bae_config[] = {
     // clang-format off
     {
@@ -2391,6 +2391,17 @@ static const device_config_t p2bae_config[] = {
             { .files_no = 0 }
         },
     },
+    {
+        .name           = "enable_hwm",
+        .description    = "Hardware Monitor (enable after POST testing)",
+        .type           = CONFIG_BINARY,
+        .default_string = NULL,
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = { { 0 } }
+    },
     { .name = "", .description = "", .type = CONFIG_END }
     // clang-format on
 };
@@ -2413,6 +2424,7 @@ int
 machine_at_p2bae_init(const machine_t *model)
 {
     int         ret = 0;
+    uint8_t     enable_hwm;
     const char *fn;
 
     if (!device_available(model->device))
@@ -2420,7 +2432,8 @@ machine_at_p2bae_init(const machine_t *model)
 
     device_context(model->device);
     fn  = device_get_bios_file(machine_get_device(machine), device_get_config_bios("bios"), 0);
-    ret = bios_load_linear(fn, 0x000c0000, 262144, 0);
+    ret        = bios_load_linear(fn, 0x000c0000, 262144, 0);
+    enable_hwm = machine_get_config_int("enable_hwm");
     device_context_restore();
 
     if (bios_only || !ret)
@@ -2428,7 +2441,7 @@ machine_at_p2bae_init(const machine_t *model)
 
     machine_at_common_init(model);
 
-    /* Candidate layout based on the Sony BIOS $PIR table. */
+    /* Sony BIOS $PIR table slots; the extracted table checksum needs validation. */
     pci_init(PCI_CONFIG_TYPE_1);
     pci_register_slot(0x00, PCI_CARD_NORTHBRIDGE, 0, 0, 0, 0);
     pci_register_slot(0x04, PCI_CARD_SOUTHBRIDGE, 1, 2, 3, 4);
@@ -2441,11 +2454,19 @@ machine_at_p2bae_init(const machine_t *model)
 
     device_add(&i440bx_device);
     device_add(&piix4e_device);
-    /* Super I/O and flash selection are provisional until POST testing. */
-    device_add_params(&w83977_device, (void *) (W83977EF | W83977_AMI | W83977_NO_NVR));
+    /* W83977EF and two SDRAM DIMMs match the P3B-1394 hardware.
+       The 39SF020 flash vendor is still provisional (2-Mbit capacity confirmed).
+       PANSWOUT# -> PIIX4E PWRBTN# follows the related ASUS P2B-LS. */
+    device_add_params(&w83977_device, (void *) (W83977EF | W83977_AMI | W83977_NO_NVR | W83977_PANSWOUT_PWRBTN));
     device_add(&sst_flash_39sf020_device);
-    spd_register(SPD_TYPE_SDRAM, 0x3, 256); /* Two DIMM slots, candidate. */
-    device_add(&as99127f_device);           /* Candidate hardware monitor. */
+    spd_register(SPD_TYPE_SDRAM, 0x3, 256);
+
+    /* The real P3B-1394 has an ASUS AS99127F hardware monitor.
+       Leave it off for initial POST bisect; enable via machine settings. */
+    if (enable_hwm) {
+        device_add(&as99127f_device);
+        hwm_values.voltages[4] = hwm_values.voltages[5];
+    }
 
     if (sound_card_current[0] == SOUND_INTERNAL)
         device_add(machine_get_snd_device(machine));
