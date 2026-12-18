@@ -1,7 +1,7 @@
 name: ASUS P3B-1394 Fast Windows x64
 
-# One fast test build for the Packard Bell ASUS P3B-1394 branch, using the retail ASUS BIOS.
-# Do not replace upstream's full Windows/ARM64 workflow.
+# One fast cached x64 test build for the retail ASUS P3B-1394 motherboard.
+# This branch-specific workflow leaves upstream's build configuration unchanged.
 on:
   push:
     branches:
