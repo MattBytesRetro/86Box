@@ -1,0 +1,94 @@
+name: PB810 Fast Windows x64
+
+# One fast test build for the Packard Bell PB810 branch, including the UniCORE 2.2 BIOS.
+# Do not replace upstream's full Windows/ARM64 workflow.
+on:
+  push:
+    branches:
+      - feature/pb810-unicore-22
+    paths:
+      - 'src/**'
+      - 'cmake/**'
+      - '**/CMakeLists.txt'
+      - 'CMakePresets.json'
+      - '.github/actions/setup-msys2/**'
+      - '.github/workflows/pb810_fast.yml'
+      - 'vcpkg.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push cancels obsolete PB810 builds instead of compiling every
+# intermediate diagnostic revision. Manual runs use the same branch group.
+concurrency:
+  group: pb810-fast-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-x64:
+    name: Qt 6 Dev UCRT64 x64 (cached)
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Prepare MSYS2 UCRT64 environment
+        uses: ./.github/actions/setup-msys2
+        with:
+          msystem: UCRT64
+
+      - name: Install compiler cache
+        run: |
+          pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-ccache
+          ccache --version
+
+      # Run-specific keys allow fresh caches to be saved after each successful
+      # build; restore-keys reuse the newest cache from an earlier revision.
+      # The first build is cold. Later builds reuse unchanged C/C++ objects.
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: pb810-ccache-ucrt64-${{ hashFiles('CMakePresets.json', '.github/workflows/pb810_fast.yml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            pb810-ccache-ucrt64-${{ hashFiles('CMakePresets.json', '.github/workflows/pb810_fast.yml') }}-
+            pb810-ccache-ucrt64-
+
+      - name: Configure CMake (Qt6 development)
+        run: |
+          cmake -S . -B build --preset development \
+            -D QT=on -D USE_QT6=on \
+            -D CMAKE_C_COMPILER_LAUNCHER=ccache \
+            -D CMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build 86Box
+        run: cmake --build build
+
+      - name: Compiler cache statistics
+        if: always()
+        run: ccache --show-stats
+
+      - name: Package Windows x64 build
+        run: cmake --install build
+
+      - name: Upload test executable
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: 86Box-P2BAE-Qt6-Windows-x64-${{ github.run_number }}
+          path: build/artifacts/**
+          if-no-files-found: error
