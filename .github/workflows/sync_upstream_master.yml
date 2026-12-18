@@ -1,0 +1,60 @@
+name: Sync upstream 86Box master
+
+# Keep this fork's master current without discarding fork-specific CI changes.
+# The sync stops on merge conflicts rather than overwriting or force-pushing.
+on:
+  schedule:
+    - cron: '17 13 * * *' # Early morning Pacific time (UTC schedule).
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+    paths:
+      - '.github/workflows/sync_upstream_master.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: upstream-master-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Safely merge upstream/master
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out fork master with complete history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Merge upstream changes without force-pushing
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream https://github.com/86Box/86Box.git
+          git fetch --no-tags upstream +refs/heads/master:refs/remotes/upstream/master
+
+          if git merge-base --is-ancestor refs/remotes/upstream/master HEAD; then
+            echo 'Already up to date with upstream/master.'
+            exit 0
+          fi
+
+          if ! git merge --no-ff --no-edit refs/remotes/upstream/master; then
+            git merge --abort || true
+            echo '::error::Upstream sync has merge conflicts. Fork master was not changed.'
+            exit 1
+          fi
+
+          # Never use --force. A concurrent update to fork/master makes this
+          # push fail safely, rather than overwriting someone else's commits.
+          git push origin HEAD:refs/heads/master
+          echo 'Successfully merged upstream/master into fork master.'
