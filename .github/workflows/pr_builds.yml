@@ -92,6 +92,14 @@ jobs:
 
     runs-on: ${{ matrix.target.runner }}
 
+    # Persist compiled objects between runs on ephemeral GitHub runners.
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+
     defaults:
       run:
         shell: ${{ matrix.target.shell }}
@@ -180,6 +188,32 @@ jobs:
         with:
           arch: ${{ matrix.target.arch }}
 
+      - name: Install compiler cache (Windows)
+        if: matrix.target.os == 'Windows'
+        run: |
+          if [ "$MSYSTEM" = "CLANGARM64" ]; then
+            pacman -S --noconfirm --needed mingw-w64-clang-aarch64-ccache
+          else
+            pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-ccache
+          fi
+
+      - name: Install compiler cache (Linux)
+        if: matrix.target.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ccache
+
+      - name: Install compiler cache (macOS)
+        if: matrix.target.os == 'macOS'
+        run: brew install ccache
+
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-pr-${{ matrix.target.os }}-${{ matrix.target.arch }}-${{ matrix.preset }}-${{ hashFiles('CMakePresets.json', '.github/workflows/pr_builds.yml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-pr-${{ matrix.target.os }}-${{ matrix.target.arch }}-${{ matrix.preset }}-
+            ccache-pr-${{ matrix.target.os }}-${{ matrix.target.arch }}-
+
       # Only fixed strings and the build ID (made of the pull request number
       # or the sanitized branch name, and a timestamp) end up in the build.sh
       # arguments, as it evaluates its CMake flags with eval.
@@ -210,6 +244,8 @@ jobs:
           status=0
           sh ../.ci/build.sh -b "$package" "$ARCH" $preset_flags \
             -D DYNAREC=ON -D QT=ON \
+            -D CMAKE_C_COMPILER_LAUNCHER=ccache \
+            -D CMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -D BUILD_TYPE=alpha -D "EMU_BUILD=GitHub build $BUILD_ID" || status=$?
 
           # Like on Jenkins, status 50 means the macOS build succeeded but
@@ -219,6 +255,10 @@ jobs:
           elif [ $status -ne 0 ]; then
             exit $status
           fi
+
+      - name: Compiler cache statistics
+        if: always()
+        run: ccache --show-stats
 
       - name: Upload artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
