@@ -73,7 +73,7 @@ jobs:
       run:
         shell: msys2 {0}
 
-    # Both Windows architectures get independent reusable compiler caches.
+    # Reuse compiled objects across Windows x64 builds.
     # Restore the last successful build's results across GitHub runner VMs.
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -131,10 +131,7 @@ jobs:
             slug: "-64"
             runner: windows-2022
             ccache_package: mingw-w64-ucrt-x86_64-ccache
-          - msystem: CLANGARM64
-            slug: -arm64
-            runner: windows-11-arm
-            ccache_package: mingw-w64-clang-aarch64-ccache
+
         # A missing manual key matches false, so full matrix runs exclude
         # 'never', which no entry has, instead
         exclude:
