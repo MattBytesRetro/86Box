@@ -1,6 +1,6 @@
 name: P2B-AE Fast Windows x64
 
-# One fast test build for our Sony VAIO / ASUS P2B-AE branch.
+# One fast test build for the Sony VAIO / ASUS P2B-AE branch, including the optional ROM.by BIOS.
 # Do not replace upstream's full Windows/ARM64 workflow.
 on:
   push:
