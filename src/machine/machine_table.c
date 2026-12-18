@@ -29204,6 +29204,13 @@ machine_has_bus(int m, uintptr_t bus_flags)
         ret |= MACHINE_BUS_AT_KBD;
 #endif
 
+    /* BCM FM530 / Packard Bell PB810 has PS/2 keyboard and mouse ports,
+       but no physical 5-pin DIN AT keyboard connector. Do not offer AT
+       keyboards, even though the generic AT-compatible test above would. */
+    if ((bus_flags & MACHINE_BUS_AT_KBD) &&
+        (machines[m].init == machine_at_pb810_init))
+        ret &= ~MACHINE_BUS_AT_KBD;
+
     return ret;
 }
 
