@@ -5,7 +5,7 @@ name: CMake (macos)
 #
 # The build types, user interfaces and architectures marked manual are only
 # built on manual runs with the full matrix option, as macOS runners are
-# scarce. Among them is the arm64 Qt 6 Dev Debug build, which the CodeQL
+# scarce. Among them is the macOS Qt 6 Dev Debug build, which the CodeQL
 # workflow already makes.
 
 on:
@@ -115,18 +115,12 @@ jobs:
           - arch: x86_64
             slug: -x86_64
             runner: macos-15-intel
-            manual: true
-          - arch: arm64
-            slug: -arm64
-            runner: macos-15
         # A missing manual key matches false, so full matrix runs exclude
         # 'never', which no entry has, instead
         exclude:
           - build:
               manual: ${{ !inputs.full_matrix || 'never' }}
           - ui:
-              manual: ${{ !inputs.full_matrix || 'never' }}
-          - environment:
               manual: ${{ !inputs.full_matrix || 'never' }}
 
     steps:

@@ -144,9 +144,6 @@ jobs:
           - arch: x86_64
             appimage_arch: x86_64
             runner: ubuntu-26.04
-          - arch: arm64
-            appimage_arch: aarch64
-            runner: ubuntu-26.04-arm
         # A missing manual key matches false, so full matrix runs exclude
         # 'never', which no entry has, instead
         exclude:
@@ -154,10 +151,6 @@ jobs:
               manual: ${{ !inputs.full_matrix || 'never' }}
           - ui:
               manual: ${{ !inputs.full_matrix || 'never' }}
-          - ui:
-              sdl2: on
-            environment:
-              arch: arm64
           - ui:
               sdl2: on
             build:

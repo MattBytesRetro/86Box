@@ -10,7 +10,7 @@ name: CMake (Windows)
 on:
 
   push:
-    # Cached fast Windows x64 workflow handles push builds on this branch.
+    # Dedicated cached x64 workflow handles pushes on this branch.
     branches-ignore:
       - sony-p2bae-test
     paths:
