@@ -2434,8 +2434,10 @@ int
 machine_at_p2bae_init(const machine_t *model)
 {
     int         ret = 0;
+    int         romby_bios;
     uint8_t     enable_hwm;
     const char *fn;
+    const char *bios_choice;
 
     pclog("P2BAE_DIAG: entered machine_at_p2bae_init.\n");
     fflush(NULL);
@@ -2447,9 +2449,11 @@ machine_at_p2bae_init(const machine_t *model)
     }
 
     device_context(model->device);
-    fn  = device_get_bios_file(machine_get_device(machine), device_get_config_bios("bios"), 0);
-    ret        = bios_load_linear(fn, 0x000c0000, 262144, 0);
-    enable_hwm = machine_get_config_int("enable_hwm");
+    bios_choice = device_get_config_bios("bios");
+    romby_bios  = !strcmp(bios_choice, "p2bae_romby");
+    fn          = device_get_bios_file(machine_get_device(machine), bios_choice, 0);
+    ret         = bios_load_linear(fn, 0x000c0000, 262144, 0);
+    enable_hwm  = machine_get_config_int("enable_hwm");
     device_context_restore();
 
     pclog("P2BAE_DIAG: BIOS load returned %d; hardware monitor=%d; bios_only=%d.\n",
@@ -2483,18 +2487,23 @@ machine_at_p2bae_init(const machine_t *model)
     pclog("P2BAE_DIAG: after i440bx/piix4e device_add.\n");
     fflush(NULL);
 
-    /* The Sony Award BIOS requests S5 on an erased first-boot CMOS. Seed
-       factory Setup Defaults only for a brand-new VM. Existing CMOS and RTC
-       settings remain untouched. The default image is deliberately generic
-       and contains no machine-specific date/time or network EEPROM data. */
+    /* Both Sony BIOS variants can request S5 on blank CMOS. Seed a matching
+       first-boot setup image: the ROM.by 4.23 BIOS needs different defaults
+       from the unmodified 3005U. Never overwrite an existing NVR file.
+       The selected BIOS is also reflected in the normal per-BIOS NVR name. */
     nvr_t *sony_nvr = device_get_priv(&nvr_at_device);
     if (sony_nvr == NULL) {
         pclog("P2BAE_DIAG: PIIX4E CMOS unavailable; cannot initialize defaults.\n");
     } else if (sony_nvr->is_new) {
-        int loaded = nvr_load_default(sony_nvr, "roms/machines/p2bae/default.nvr");
-        pclog("P2BAE_DIAG: fresh CMOS; factory defaults loaded=%d.\n", loaded);
+        const char *default_nvr = romby_bios
+            ? "roms/machines/p2bae/default_romby.nvr"
+            : "roms/machines/p2bae/default.nvr";
+        int loaded = nvr_load_default(sony_nvr, default_nvr);
+        pclog("P2BAE_DIAG: fresh %s CMOS; defaults '%s' loaded=%d.\n",
+              romby_bios ? "ROM.by" : "Sony", default_nvr, loaded);
     } else {
-        pclog("P2BAE_DIAG: existing CMOS preserved; factory defaults not loaded.\n");
+        pclog("P2BAE_DIAG: existing %s CMOS preserved; factory defaults not loaded.\n",
+              romby_bios ? "ROM.by" : "Sony");
     }
     fflush(NULL);
     /* W83977EF and two SDRAM DIMMs match the P3B-1394 hardware.
