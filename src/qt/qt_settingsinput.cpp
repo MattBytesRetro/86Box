@@ -195,6 +195,12 @@ SettingsInput::onCurrentMachineChanged(int machineId)
 
         bool pc5086_filter = (strstr(keyboard_get_internal_name(i), "ps") && machines[machineId].init == machine_xt_pc5086_init);
 
+        /* BCM FM530 (Packard Bell PB810/PB820 and AST variants) has no
+           5-pin DIN AT keyboard port. Offer PS/2 and USB keyboards only. */
+        if ((machines[machineId].init == machine_at_pb810_init) &&
+            (i != KEYBOARD_TYPE_PS2) && (i != KEYBOARD_TYPE_USB))
+            continue;
+
         if ((ikbd != has_int_kbd) || !device_is_valid(dev, machineId) || pc5086_filter)
             continue;
 
