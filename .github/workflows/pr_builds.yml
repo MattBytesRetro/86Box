@@ -1,37 +1,9 @@
 name: Pull request builds
 
-# Builds Windows x64 pull requests with the same build script as
-# Jenkins (.ci/build.sh). Dev branch builds are only made for pull requests
-# with the "dev branch" label.
-#
-# The label name is also used in the concurrency group below, so keep both
-# in sync when renaming it.
-#
-# Links to the builds are posted by the pull request build links workflow,
-# which can comment on pull requests from forks.
-#
-# Branches without a pull request can be built with a manual run, whose
-# builds are only available from the run's page.
+# Optional Windows x64 packaged builds, run manually.
+# The automatic executable build is the CMake (Windows) push workflow.
 
 on:
-
-  pull_request:
-    types:
-      - opened
-      - reopened
-      - synchronize
-      - labeled
-      - closed
-    paths:
-      - src/**
-      - cmake/**
-      - "**/CMakeLists.txt"
-      - "CMakePresets.json"
-      - .ci/**
-      - .github/actions/setup-macports/**
-      - .github/workflows/pr_builds.yml
-      - vcpkg.json
-      - "!**/Makefile*"
 
   workflow_dispatch:
     inputs:
@@ -40,14 +12,10 @@ on:
         type: boolean
         default: false
 
-# Cancel superseded runs for the same pull request. Adding any label other
-# than the dev branch one does not build anything, so it gets a unique group
-# so as to not cancel a build in progress, as do manual runs. Closing a pull
-# request (including merging it) builds nothing either, but only cancels the
-# build in progress.
+# Each manual invocation is independent.
 concurrency:
-  group: ${{ github.workflow }}-${{ (github.event.action != 'labeled' || github.event.label.name == 'dev branch') && github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.run_id }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -59,8 +27,6 @@ jobs:
   prepare:
 
     name: Prepare build ID
-
-    if: github.event.action != 'closed' && (github.event.action != 'labeled' || github.event.label.name == 'dev branch')
 
     runs-on: ubuntu-latest
 
@@ -106,7 +72,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        preset: ${{ fromJSON((contains(github.event.pull_request.labels.*.name, 'dev branch') || inputs.dev) && '["Regular", "Dev"]' || '["Regular"]') }}
+        preset: ${{ fromJSON(inputs.dev && '["Regular", "Dev"]' || '["Regular"]') }}
         target:
           - os: Windows
             arch: "64"
@@ -118,7 +84,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       # Pull requests can't save caches for other pull requests, and the few

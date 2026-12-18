@@ -1,35 +1,12 @@
 name: CMake (Windows)
 
-# Compile checks for the configurations the pull request builds (made with
-# .ci/build.sh) don't cover.
-#
-# The build types and user interfaces marked manual are only built on manual
-# runs with the full matrix option. Among them is the UCRT64 Qt 6 Dev Debug
-# build, which the CodeQL workflow already makes (though with a shared Qt).
+# Primary automatic Windows x64 executable build for this fork.
+# Run once on code pushes, including pushes to open PR branches.
+# Additional configurations are available via manual dispatch.
 
 on:
 
   push:
-    paths:
-      - src/**
-      - cmake/**
-      - "**/CMakeLists.txt"
-      - "CMakePresets.json"
-      - "!.github/workflows/**"
-      - .github/actions/setup-msys2/**
-      - .github/workflows/cmake_windows_msys2.yml
-      - vcpkg.json
-      - "!**/Makefile*"
-
-  # Closing a pull request (including merging it) starts a run that builds
-  # nothing, only cancelling the run in progress through the concurrency
-  # group below
-  pull_request:
-    types:
-      - opened
-      - reopened
-      - synchronize
-      - closed
     paths:
       - src/**
       - cmake/**
@@ -51,21 +28,16 @@ on:
         type: boolean
         default: true
 
-# Cancel superseded runs for the same pull request. Pushes to master share
-# a group too, so that while one is building, only the newest of the pushes
-# after it waits instead of all of them. Other events get a unique group so
-# that they are never cancelled or held back.
+# A newer push to master supersedes its previous build.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.ref == 'refs/heads/master' && github.event_name == 'push' && 'master') || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}
+  group: ${{ github.workflow }}-${{ (github.ref == 'refs/heads/master' && github.event_name == 'push' && 'master') || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
 
 jobs:
 
   windows:
 
     name: "${{ matrix.ui.name }}, ${{ matrix.build.name }}, ${{ matrix.environment.msystem }}"
-
-    if: github.event.action != 'closed'
 
     runs-on: ${{ matrix.environment.runner }}
 
