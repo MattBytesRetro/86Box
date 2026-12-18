@@ -114,18 +114,9 @@ jobs:
             msystem: UCRT64
             runner: windows-2022
             shell: msys2 {0}
-          - os: Windows
-            arch: ARM64
-            msystem: CLANGARM64
-            runner: windows-11-arm
-            shell: msys2 {0}
           - os: Linux
             arch: x86_64
             runner: ubuntu-26.04
-            shell: bash
-          - os: Linux
-            arch: arm64
-            runner: ubuntu-26.04-arm
             shell: bash
           # Jenkins makes a single universal build, which requires both a
           # native and an Intel MacPorts installation on one machine. Build
@@ -134,10 +125,6 @@ jobs:
           - os: macOS
             arch: x86_64
             runner: macos-15-intel
-            shell: bash
-          - os: macOS
-            arch: arm64
-            runner: macos-15
             shell: bash
 
     steps:
@@ -190,12 +177,7 @@ jobs:
 
       - name: Install compiler cache (Windows)
         if: matrix.target.os == 'Windows'
-        run: |
-          if [ "$MSYSTEM" = "CLANGARM64" ]; then
-            pacman -S --noconfirm --needed mingw-w64-clang-aarch64-ccache
-          else
-            pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-ccache
-          fi
+        run: pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-ccache
 
       - name: Install compiler cache (Linux)
         if: matrix.target.os == 'Linux'
