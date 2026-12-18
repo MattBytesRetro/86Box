@@ -2572,7 +2572,7 @@ machine_at_p2bae_p3b1394_init(const machine_t *model, int sony_oem)
     uint8_t     enable_hwm;
     const char *fn;
     const char *bios_choice;
-    nvr_t      *sony_nvr;
+    nvr_t      *board_nvr;
 
     if (!device_available(model->device))
         return 0;
@@ -2604,14 +2604,15 @@ machine_at_p2bae_p3b1394_init(const machine_t *model, int sony_oem)
     device_add(&i440bx_device);
     device_add(&piix4e_device);
 
-    /* Sony's BIOS and the optional ROM.by-patched BIOS need distinct CMOS
-       defaults on a brand-new VM. Never overwrite existing CMOS settings. */
-    sony_nvr = device_get_priv(&nvr_at_device);
-    if (sony_oem && (sony_nvr != NULL) && sony_nvr->is_new) {
-        const char *default_nvr = romby_bios
-            ? "roms/machines/p2bae/default_romby.nvr"
-            : "roms/machines/p2bae/default.nvr";
-        (void) nvr_load_default(sony_nvr, default_nvr);
+    /* Seed CMOS with the matching BIOS defaults only for a new VM.
+       Preserve existing CMOS for both retail ASUS and Sony OEM machines. */
+    board_nvr = device_get_priv(&nvr_at_device);
+    if ((board_nvr != NULL) && board_nvr->is_new) {
+        const char *default_nvr = sony_oem
+            ? (romby_bios ? "roms/machines/p2bae/default_romby.nvr"
+                          : "roms/machines/p2bae/default.nvr")
+            : "roms/machines/p3b1394/default.nvr";
+        (void) nvr_load_default(board_nvr, default_nvr);
     }
 
     /* W83977EF Super I/O, 2-Mbit BIOS flash, and two SDRAM DIMM sockets.
