@@ -2389,6 +2389,17 @@ static const device_config_t p2bae_config[] = {
                 .size          = 262144,
                 .files         = { "roms/machines/p2bae/3005u.bin", "" }
             },
+            {
+                /* P3B-1394 retail BIOS can run on the related Sony P2B-AE,
+                   but is not a Sony OEM BIOS; keep Sony 3005U as default. */
+                .name          = "ASUS P3B-1394 - 2004 Beta 001 (Experimental)",
+                .internal_name = "p2bae_p3b1394_2004001",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 262144,
+                .files         = { "roms/machines/p2bae/2004001.bin", "" }
+            },
             { .files_no = 0 }
         },
     },
