@@ -1,15 +1,14 @@
 name: Pull request builds
 
-# Builds pull requests for all platforms with the same build script as
+# Builds Windows x64 pull requests with the same build script as
 # Jenkins (.ci/build.sh). Dev branch builds are only made for pull requests
 # with the "dev branch" label.
 #
 # The label name is also used in the concurrency group below, so keep both
 # in sync when renaming it.
 #
-# The macOS builds use the MacPorts installations cached by the MacPorts
-# cache workflow. Links to the builds are posted by the pull request build
-# links workflow, which can comment on pull requests from forks.
+# Links to the builds are posted by the pull request build links workflow,
+# which can comment on pull requests from forks.
 #
 # Branches without a pull request can be built with a manual run, whose
 # builds are only available from the run's page.
@@ -114,18 +113,6 @@ jobs:
             msystem: UCRT64
             runner: windows-2022
             shell: msys2 {0}
-          - os: Linux
-            arch: x86_64
-            runner: ubuntu-26.04
-            shell: bash
-          # Jenkins makes a single universal build, which requires both a
-          # native and an Intel MacPorts installation on one machine. Build
-          # each architecture on its own runner instead. Keep these in sync
-          # with the MacPorts cache workflow.
-          - os: macOS
-            arch: x86_64
-            runner: macos-15-intel
-            shell: bash
 
     steps:
       - name: Checkout repository
@@ -157,35 +144,9 @@ jobs:
             choco install 7zip -y --no-progress
           }
 
-      # Local actions are loaded from the checked out pull request, which may
-      # be based on a commit without them. Check them out from the commit this
-      # workflow runs from instead (the merge commit for pull requests), so
-      # that they always match it.
-      - name: Checkout actions
-        if: matrix.target.os == 'macOS'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: _workflow
-          sparse-checkout: .github/actions
-          persist-credentials: false
-
-      - name: Set up MacPorts
-        if: matrix.target.os == 'macOS'
-        uses: ./_workflow/.github/actions/setup-macports
-        with:
-          arch: ${{ matrix.target.arch }}
-
       - name: Install compiler cache (Windows)
         if: matrix.target.os == 'Windows'
         run: pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-ccache
-
-      - name: Install compiler cache (Linux)
-        if: matrix.target.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ccache
-
-      - name: Install compiler cache (macOS)
-        if: matrix.target.os == 'macOS'
-        run: brew install ccache
 
       - name: Restore compiler cache
         uses: actions/cache@v4
