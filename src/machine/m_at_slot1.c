@@ -2389,6 +2389,15 @@ static const device_config_t p2bae_config[] = {
                 .size          = 262144,
                 .files         = { "roms/machines/p2bae/3005u.bin", "" }
             },
+            {
+                .name          = "AwardBIOS v4.51PG - Sony Revision 3005U (ROM.by 4.23 patched)",
+                .internal_name = "p2bae_romby",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 262144,
+                .files         = { "roms/machines/p2bae/3005u_romby.bin", "" }
+            },
             { .files_no = 0 }
         },
     },
