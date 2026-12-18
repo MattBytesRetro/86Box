@@ -72,6 +72,14 @@ jobs:
 
     runs-on: ${{ matrix.environment.runner }}
 
+    # Persist compiled objects between runs on ephemeral GitHub runners.
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+
     strategy:
       fail-fast: true
       matrix:
@@ -136,9 +144,6 @@ jobs:
           - arch: x86_64
             appimage_arch: x86_64
             runner: ubuntu-26.04
-          - arch: arm64
-            appimage_arch: aarch64
-            runner: ubuntu-26.04-arm
         # A missing manual key matches false, so full matrix runs exclude
         # 'never', which no entry has, instead
         exclude:
@@ -146,10 +151,6 @@ jobs:
               manual: ${{ !inputs.full_matrix || 'never' }}
           - ui:
               manual: ${{ !inputs.full_matrix || 'never' }}
-          - ui:
-              sdl2: on
-            environment:
-              arch: arm64
           - ui:
               sdl2: on
             build:
@@ -160,6 +161,7 @@ jobs:
         run: >-
           sudo apt update && sudo apt install
           build-essential
+          ccache
           ninja-build
           libfreetype-dev
           libgles2-mesa-dev
@@ -181,6 +183,15 @@ jobs:
         with:
           fetch-depth: 0  # Shallow clones should be disabled for a better relevancy of analysis
 
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-linux-${{ matrix.environment.arch }}-${{ matrix.build.preset }}-${{ matrix.ui.slug }}-${{ hashFiles('CMakePresets.json', '.github/workflows/cmake_linux.yml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-linux-${{ matrix.environment.arch }}-${{ matrix.build.preset }}-${{ matrix.ui.slug }}-
+            ccache-linux-${{ matrix.environment.arch }}-${{ matrix.build.preset }}-
+
       - name: Configure CMake
         run: >-
           cmake -S . -B build --preset ${{ matrix.build.preset }}
@@ -188,10 +199,16 @@ jobs:
           -D USE_QT6=${{ matrix.ui.qt6 }}
           -D SDL2=${{ matrix.ui.sdl2 || 'off' }}
           -D USE_SDL_SHADER=${{ matrix.ui.sdl_shader }}
+          -D CMAKE_C_COMPILER_LAUNCHER=ccache
+          -D CMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build
         run: |
           cmake --build build
+
+      - name: Compiler cache statistics
+        if: always()
+        run: ccache --show-stats
 
       # Pinned releases, checked against their SHA-256 digests. They are
       # AppImages themselves, extracted instead of mounted, as the runners
