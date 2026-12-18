@@ -68,6 +68,14 @@ jobs:
 
     runs-on: ${{ matrix.environment.runner }}
 
+    # Persist compiled objects between runs on ephemeral GitHub runners.
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+
     strategy:
       fail-fast: true
       matrix:
@@ -125,6 +133,7 @@ jobs:
       - name: Install dependencies
         run: >-
           brew install
+          ccache
           sdl3
           rtmidi
           openal-soft
@@ -142,6 +151,15 @@ jobs:
         with:
           fetch-depth: 0  # Shallow clones should be disabled for a better relevancy of analysis
 
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-macos-${{ matrix.environment.arch }}-${{ matrix.build.preset }}-${{ matrix.ui.slug }}-${{ hashFiles('CMakePresets.json', '.github/workflows/cmake_macos.yml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-macos-${{ matrix.environment.arch }}-${{ matrix.build.preset }}-${{ matrix.ui.slug }}-
+            ccache-macos-${{ matrix.environment.arch }}-${{ matrix.build.preset }}-
+
       - name: Configure CMake
         run: >-
           cmake -S . -B build --preset ${{ matrix.build.preset }}
@@ -154,9 +172,15 @@ jobs:
           -D OpenAL_ROOT=$(brew --prefix openal-soft)
           -D LIBSERIALPORT_ROOT=$(brew --prefix libserialport)
           -D LibArchive_ROOT=$(brew --prefix libarchive)
+          -D CMAKE_C_COMPILER_LAUNCHER=ccache
+          -D CMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build
         run: cmake --build build
+
+      - name: Compiler cache statistics
+        if: always()
+        run: ccache --show-stats
 
       - name: Generate package
         run: cmake --install build
