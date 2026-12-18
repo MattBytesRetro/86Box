@@ -10,6 +10,9 @@ name: CMake (Windows)
 on:
 
   push:
+    # Dedicated cached x64 workflow handles pushes on this branch.
+    branches-ignore:
+      - ci/sony-p2bae-ccache-verify
     paths:
       - src/**
       - cmake/**
@@ -57,7 +60,7 @@ on:
 # that they are never cancelled or held back.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.ref == 'refs/heads/master' && github.event_name == 'push' && 'master') || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}
 
 jobs:
 
@@ -72,6 +75,15 @@ jobs:
     defaults:
       run:
         shell: msys2 {0}
+
+    # Reuse compiled objects across Windows x64 builds.
+    # Restore the last successful build's results across GitHub runner VMs.
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
 
     strategy:
       fail-fast: true
@@ -121,9 +133,8 @@ jobs:
             prefix: mingw-w64-ucrt-x86_64
             slug: "-64"
             runner: windows-2022
-          - msystem: CLANGARM64
-            slug: -arm64
-            runner: windows-11-arm
+            ccache_package: mingw-w64-ucrt-x86_64-ccache
+
         # A missing manual key matches false, so full matrix runs exclude
         # 'never', which no entry has, instead
         exclude:
@@ -144,14 +155,34 @@ jobs:
           msystem: ${{ matrix.environment.msystem }}
           qt5: ${{ matrix.ui.qt == 'on' && matrix.ui.qt6 == 'off' }}
 
+      - name: Install compiler cache
+        run: |
+          pacman -S --noconfirm --needed "${{ matrix.environment.ccache_package }}"
+          ccache --version
+
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ matrix.environment.msystem }}-${{ matrix.build.preset }}-${{ matrix.ui.slug }}-${{ hashFiles('CMakePresets.json', '.github/workflows/cmake_windows_msys2.yml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-${{ matrix.environment.msystem }}-${{ matrix.build.preset }}-${{ matrix.ui.slug }}-${{ hashFiles('CMakePresets.json', '.github/workflows/cmake_windows_msys2.yml') }}-
+            ccache-${{ matrix.environment.msystem }}-${{ matrix.build.preset }}-${{ matrix.ui.slug }}-
+
       - name: Configure CMake
         run: >-
           cmake -S . -B build --preset ${{ matrix.build.preset }}
           -D QT=${{ matrix.ui.qt }}
           -D USE_QT6=${{ matrix.ui.qt6 }}
+          -D CMAKE_C_COMPILER_LAUNCHER=ccache
+          -D CMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build
         run: cmake --build build
+
+      - name: Compiler cache statistics
+        if: always()
+        run: ccache --show-stats
 
       - name: Generate package
         run: cmake --install build

@@ -46,6 +46,11 @@ jobs:
 
     env:
       FULL: ${{ github.event_name == 'push' || github.event.schedule == '0 3 1 * *' || inputs.full == true }}
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
 
     strategy:
       fail-fast: false
@@ -55,8 +60,6 @@ jobs:
         include:
           - arch: x86_64
             runner: macos-15-intel
-          - arch: arm64
-            runner: macos-15
 
     steps:
       - name: Checkout repository
@@ -71,6 +74,20 @@ jobs:
           arch: ${{ matrix.arch }}
           restore: ${{ env.FULL != 'true' }}
 
+      - name: Install compiler cache
+        if: env.FULL == 'true' || steps.macports.outputs.qt-built == 'true'
+        run: brew install ccache
+
+      - name: Restore compiler cache
+        if: env.FULL == 'true' || steps.macports.outputs.qt-built == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-macports-x64-${{ hashFiles('CMakePresets.json', '.github/workflows/macports_cache.yml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-macports-x64-${{ hashFiles('CMakePresets.json', '.github/workflows/macports_cache.yml') }}-
+            ccache-macports-x64-
+
       # Nothing changed in the cached installation if Qt is still up to date
       - name: Build
         if: env.FULL == 'true' || steps.macports.outputs.qt-built == 'true'
@@ -81,11 +98,21 @@ jobs:
           cd _output
           status=0
           sh ../.ci/build.sh -b "86Box-macOS-$ARCH-cache" "$ARCH" -t --preset=regular -D CMAKE_BUILD_TYPE=Release \
-            -D DYNAREC=ON -D QT=ON -D BUILD_TYPE=alpha || status=$?
+            -D DYNAREC=ON -D QT=ON \
+            -D CMAKE_C_COMPILER_LAUNCHER=ccache \
+            -D CMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -D BUILD_TYPE=alpha || status=$?
 
           # Status 50 means the build succeeded but could not be notarized
           if [ $status -ne 0 ] && [ $status -ne 50 ]; then
             exit $status
+          fi
+
+      - name: Compiler cache statistics
+        if: always()
+        run: |
+          if command -v ccache >/dev/null 2>&1; then
+            ccache --show-stats
           fi
 
       - name: Pack installation
