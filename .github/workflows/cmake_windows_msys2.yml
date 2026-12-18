@@ -10,6 +10,9 @@ name: CMake (Windows)
 on:
 
   push:
+    # Use the dedicated cached Windows x64 workflow for PB810 testing.
+    branches-ignore:
+      - feature/pb810-unicore-22
     paths:
       - src/**
       - cmake/**
