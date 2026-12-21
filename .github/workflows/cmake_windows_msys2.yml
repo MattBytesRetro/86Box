@@ -2,6 +2,7 @@ name: CMake (Windows)
 
 # Primary automatic Windows x64 executable build for this fork.
 # Run once on code pushes, including pushes to open PR branches.
+# Temporary sync preview also uses this single default configuration.
 # Additional configurations are available via manual dispatch.
 
 on:

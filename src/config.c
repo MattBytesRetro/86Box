@@ -67,6 +67,7 @@
 #include <86box/hdc.h>
 #include <86box/hdc_ide.h>
 #include <86box/fdd.h>
+#include <86box/media.h>
 #include <86box/fdd_tape.h>
 #include <86box/fdd_audio.h>
 #include <86box/fdc_ext.h>
@@ -1260,10 +1261,14 @@ load_input_devices(void)
         sprintf(temp, "joystick_%i_nr", js);
         joystick_state[gp][js].plat_joystick_nr = ini_section_get_int(cat, temp, 0);
 
+        joystick_state[gp][js].axis_mapping_unset = 0;
+        joystick_state[gp][js].axis_mapping_type  = joystick_type[joy_insn];
         if (joystick_state[gp][js].plat_joystick_nr) {
             // --- Load Axis Mappings ---
             for (int axis_nr = 0; axis_nr < joystick_get_axis_count(joystick_type[joy_insn]); axis_nr++) {
                 sprintf(temp, "joystick_%i_axis_%i", js, axis_nr);
+                if (ini_section_get_string(cat, temp, NULL) == NULL)
+                    joystick_state[gp][js].axis_mapping_unset |= 1u << axis_nr;
                 joystick_state[gp][js].axis_mapping[axis_nr] = ini_section_get_int(cat, temp, axis_nr);
             }
 
@@ -1429,6 +1434,146 @@ load_sound(void)
         sb_input_rate = FREQ_44100;
 
     fm_radio_load_ini(config);
+}
+
+/* Read the settings a modem stored with AT&W. Returns their size, 0 if there are none. */
+static size_t
+modem_profile_read(const char *fmt, int instance, uint8_t *buf, size_t size)
+{
+    char   fn[512];
+    size_t len;
+    FILE  *f;
+
+    snprintf(fn, sizeof(fn), fmt, machine_get_internal_name(), instance);
+    f = nvr_fopen(fn, "rb");
+    if (f == NULL)
+        return 0;
+
+    len = fread(buf, 1, size, f);
+    fclose(f);
+
+    return len;
+}
+
+/* Migrate the old network card modem to the modem device of the COM port it was on. Both have the
+   same configuration section and stored settings, but with the number of the network card on the
+   former and the number of the COM port on the latter, so those have to move as well. */
+static void
+migrate_net_modem(void)
+{
+    static const char *const net_keys[] = { "card", "net_type", "host_device", "link" };
+
+    ini_section_t net   = ini_find_section(config, "Network");
+    ini_section_t ports;
+    ini_t         old   = NULL;
+    uint8_t       profile[NET_CARD_MAX][256];
+    size_t        profile_len[NET_CARD_MAX] = { 0 };
+    int           port[NET_CARD_MAX];         /* COM port to migrate to, -1 for none */
+    int           is_modem[NET_CARD_MAX] = { 0 };
+    int           used[SERIAL_MAX]       = { 0 }; /* the COM port has a modem in the end */
+    char          temp[512];
+    const char   *p;
+
+    /* Take the old modems and their settings out before putting anything in its new place,
+       as one modem's new number can be another one's old number. */
+    for (int c = 0; c < NET_CARD_MAX; c++) {
+        port[c] = -1;
+
+        sprintf(temp, "net_%02i_card", c + 1);
+        p = ini_section_get_string(net, temp, "none");
+        if (c == 0) /* legacy configuration which supported only one NIC */
+            p = ini_section_get_string(net, "net_card", (char *) p);
+        if (strcmp(p, "modem"))
+            continue;
+        is_modem[c] = 1;
+
+        if (old == NULL)
+            old = ini_new();
+
+        for (int i = 0; i < (sizeof(net_keys) / sizeof(net_keys[0])); i++) {
+            sprintf(temp, "net_%02i_%s", c + 1, net_keys[i]);
+            ini_section_delete_var(net, temp);
+        }
+        if (c == 0) {
+            ini_section_delete_var(net, "net_card");
+            ini_section_delete_var(net, "net_type");
+            ini_section_delete_var(net, "net_host_device");
+        }
+
+        sprintf(temp, "%s #%i", char_modem_device.name, c + 1);
+        ini_section_t sec = ini_find_section(config, temp);
+        port[c]           = ini_section_get_int(sec, "port", 0);
+        ini_copy_section(ini_find_or_create_section(old, temp), sec);
+
+        /* The first modem got the port when more than one was set to it. */
+        if ((port[c] < 0) || (port[c] >= (SERIAL_MAX - 1)) || used[port[c]]) {
+            port[c] = -1;
+            continue;
+        }
+        used[port[c]] = 1;
+
+        profile_len[c] = modem_profile_read("%s_modem_%d.nvr", c + 1, profile[c], sizeof(profile[c]));
+        if (profile_len[c] == 0)
+            profile_len[c] = modem_profile_read("%s_net_modem_%d.nvr", c + 1, profile[c], sizeof(profile[c]));
+    }
+
+    if (old == NULL)
+        return;
+
+    /* These modems took their port over any device that was selected for it. */
+    ports = ini_find_or_create_section(config, "Ports (COM & LPT)");
+    for (int c = 0; c < (SERIAL_MAX - 1); c++) {
+        sprintf(temp, "serial%d_device", c + 1);
+        if (used[c]) {
+            ini_section_set_string(ports, temp, char_modem_device.internal_name);
+            sprintf(temp, "serial%d_passthrough_enabled", c + 1);
+            ini_section_delete_var(ports, temp);
+        } else
+            used[c] = !strcmp(ini_section_get_string(ports, temp, "none"), char_modem_device.internal_name);
+    }
+
+    /* Clear the old numbers, unless they belong to a modem which was already on that COM port. */
+    for (int c = 0; c < NET_CARD_MAX; c++) {
+        if (!is_modem[c] || used[c])
+            continue;
+
+        sprintf(temp, "%s #%i", char_modem_device.name, c + 1);
+        ini_section_t sec = ini_find_section(config, temp);
+        ini_copy_section(sec, NULL);
+        ini_delete_section_if_empty(config, sec);
+    }
+
+    for (int c = 0; c < NET_CARD_MAX; c++) {
+        if (port[c] < 0)
+            continue;
+
+        sprintf(temp, "%s #%i", char_modem_device.name, c + 1);
+        ini_section_t from = ini_find_section(old, temp);
+        sprintf(temp, "%s #%i", char_modem_device.name, port[c] + 1);
+        ini_section_t to = ini_find_or_create_section(config, temp);
+        ini_copy_section(to, from);
+        ini_section_delete_var(to, "port");
+        ini_section_delete_var(to, "baudrate");
+        ini_delete_section_if_empty(config, to);
+
+        if (port[c] == c)
+            continue;
+
+        snprintf(temp, sizeof(temp), "%s_modem_%d.nvr", machine_get_internal_name(), port[c] + 1);
+        if (profile_len[c] == 0) {
+            /* Don't leave the settings of another modem that had this number. */
+            if ((port[c] < NET_CARD_MAX) && is_modem[port[c]])
+                remove(nvr_path(temp));
+        } else {
+            FILE *f = nvr_fopen(temp, "wb");
+            if (f != NULL) {
+                fwrite(profile[c], 1, profile_len[c], f);
+                fclose(f);
+            }
+        }
+    }
+
+    ini_close(old);
 }
 
 /* Load "Network" section. */
@@ -1899,6 +2044,27 @@ load_image_file(char *dest, char *p, uint8_t *ui_wp)
         free(above);
 
     return ret;
+}
+
+/* Restores the playlist that the image of a drive is from; drive is "fdd" or "cdrom", as in the keys.
+   Call it after the image itself was loaded. */
+static void
+load_playlist(ini_section_t cat, const char *drive, media_kind_t kind, int id)
+{
+    char  temp[512];
+    char  fn[MAX_IMAGE_PATH_LEN] = { 0 };
+    char *p;
+    int   index;
+
+    snprintf(temp, sizeof(temp), "%s_%02i_playlist_index", drive, id + 1);
+    index = ini_section_get_int(cat, temp, 0);
+
+    snprintf(temp, sizeof(temp), "%s_%02i_playlist", drive, id + 1);
+    p = ini_section_get_string(cat, temp, "");
+    if ((p[0] != 0x00) && load_image_file(fn, p, NULL))
+        fn[0] = 0x00;
+
+    media_set_playlist(kind, id, fn, index);
 }
 
 /* Load "USB flash drives" section: which image is in which USB port, and
@@ -2469,6 +2635,8 @@ load_floppy_and_cdrom_drives(void)
             d = fdd_get_from_internal_name("525_2hd");
         else if (!strcmp(p, "35_2hd_ps2"))
             d = fdd_get_from_internal_name("35_2hd");
+        else if (!strcmp(p, "35_2hd_nec"))
+            d = fdd_get_from_internal_name("35_2hd_3mode");
         else
             d = fdd_get_from_internal_name(p);
         fdd_set_type(&drives[c], d);
@@ -2545,6 +2713,8 @@ load_floppy_and_cdrom_drives(void)
                           "than %i\n", c + 1, i + 1, MAX_IMAGE_PATH_LEN - 1);
             }
         }
+
+        load_playlist(cat, "fdd", MEDIA_FLOPPY, c);
     }
 
     floppy_ioctl_set_buffering(ini_section_get_int(cat, "fdd_host_buffering", 1));
@@ -2606,7 +2776,12 @@ load_floppy_and_cdrom_drives(void)
         /* Default values, needed for proper operation of the Settings dialog. */
         cdrom[c].mke_channel = cdrom[c].ide_channel = cdrom[c].scsi_device_id = c & 3;
 
-        if (cdrom[c].bus_type == CDROM_BUS_SONY) {
+        if (cdrom[c].bus_type == CDROM_BUS_MITSUMI) {
+            /* Older configurations omitted the type and always reported D10. */
+            if (cdrom_drive_types[cdrom_get_type(c)].bus_type != BUS_TYPE_MITSUMI)
+                cdrom_set_type(c, cdrom_get_from_internal_name(CDROM_MITSUMI_DEFAULT));
+            cdrom[c].speed = cdrom_get_speed(cdrom_get_type(c));
+        } else if (cdrom[c].bus_type == CDROM_BUS_SONY) {
             if (cdrom_drive_types[cdrom_get_type(c)].bus_type != CDROM_BUS_SONY)
                 cdrom_set_type(c, cdrom_get_from_internal_name("sony_cdu31a"));
             cdrom[c].speed = cdrom_get_speed(cdrom_get_type(c));
@@ -2731,6 +2906,8 @@ load_floppy_and_cdrom_drives(void)
             }
         }
 
+        load_playlist(cat, "cdrom", MEDIA_CDROM, c);
+
         /* If the CD-ROM is disabled, delete all its variables. */
         if (cdrom[c].bus_type == CDROM_BUS_DISABLED) {
             sprintf(temp, "cdrom_%02i_parameters", c + 1);
@@ -2749,6 +2926,12 @@ load_floppy_and_cdrom_drives(void)
             ini_section_delete_var(cat, temp);
 
             sprintf(temp, "cdrom_%02i_image_path", c + 1);
+            ini_section_delete_var(cat, temp);
+
+            sprintf(temp, "cdrom_%02i_playlist", c + 1);
+            ini_section_delete_var(cat, temp);
+
+            sprintf(temp, "cdrom_%02i_playlist_index", c + 1);
             ini_section_delete_var(cat, temp);
 
             for (int i = 0; i < MAX_PREV_IMAGES; i++) {
@@ -3759,6 +3942,7 @@ config_load(void)
         load_video();                   /* Video */
         load_input_devices();           /* Input devices */
         load_sound();                   /* Sound */
+        migrate_net_modem();
         load_network();                 /* Network */
         load_ports();                   /* Ports (COM & LPT) */
         load_usb_flash_drives();        /* USB flash drives */
@@ -4578,7 +4762,13 @@ save_input_devices(void)
                 // --- Save Axis Mappings ---
                 for (int axis_nr = 0; axis_nr < joystick_get_axis_count(joystick_type[joy_insn]); axis_nr++) {
                     sprintf(temp, "joystick_%i_axis_%i", js, axis_nr);
-                    ini_section_set_int(cat, temp, joystick_state[gp][js].axis_mapping[axis_nr]);
+                    /* A mapping not yet picked (this slot's host pad is not
+                       present) stays out of the file, so it is picked when
+                       the pad is. */
+                    if (joystick_state[gp][js].axis_mapping_unset & (1u << axis_nr))
+                        ini_section_delete_var(cat, temp);
+                    else
+                        ini_section_set_int(cat, temp, joystick_state[gp][js].axis_mapping[axis_nr]);
                 }
 
                 // --- Save Button Mappings ---
@@ -5015,6 +5205,29 @@ save_image_file(char *cat, char *var, char *src)
         free(above);
 }
 
+/* Saves the playlist that the image of a drive is from, with keys as for load_playlist(). */
+static void
+save_playlist(ini_section_t cat, const char *drive, media_kind_t kind, int id, int attached)
+{
+    char temp[512];
+    char fn[MAX_IMAGE_PATH_LEN];
+    int  index = 0;
+
+    const int has_playlist = attached && media_get_playlist(kind, id, fn, sizeof(fn), &index);
+
+    snprintf(temp, sizeof(temp), "%s_%02i_playlist", drive, id + 1);
+    if (has_playlist)
+        save_image_file(cat, temp, fn);
+    else
+        ini_section_delete_var(cat, temp);
+
+    snprintf(temp, sizeof(temp), "%s_%02i_playlist_index", drive, id + 1);
+    if (has_playlist)
+        ini_section_set_int(cat, temp, index);
+    else
+        ini_section_delete_var(cat, temp);
+}
+
 /* Save "USB flash drives" section. */
 static void
 save_usb_flash_drives(void)
@@ -5027,8 +5240,7 @@ save_usb_flash_drives(void)
     uint8_t       wp;
 
     for (int c = 0; c < USB_PORTS_MAX; c++) {
-        /* A stick built from a folder or an archive isn't kept, as on the other drives. */
-        if (usb_flash_cfg_get(c, label, fn, &wp) && !fat_image_is_source(fn)) {
+        if (usb_flash_cfg_get(c, label, fn, &wp)) {
             sprintf(temp, "usb_flash_%02i_port", c + 1);
             ini_section_set_string(cat, temp, label);
             sprintf(temp, "usb_flash_%02i_fn", c + 1);
@@ -5619,9 +5831,7 @@ save_floppy_and_cdrom_drives(void)
                                    fdd_get_internal_name(fdd_get_type(&drives[c])));
 
         sprintf(temp, "fdd_%02i_fn", c + 1);
-        if (drv->folder_image)
-            ini_section_delete_var(cat, temp);
-        else if (strlen(drv->image_path) == 0 || strstr(drv->image_path, "ioctl://") != NULL) {
+        if (strlen(drv->image_path) == 0 || strstr(drv->image_path, "ioctl://") != NULL) {
             ini_section_delete_var(cat, temp);
 
             drv->read_only = 0;
@@ -5633,6 +5843,8 @@ save_floppy_and_cdrom_drives(void)
 
         sprintf(temp, "fdd_%02i_writeprot", c + 1);
         ini_section_delete_var(cat, temp);
+
+        save_playlist(cat, "fdd", MEDIA_FLOPPY, c, 1);
 
         sprintf(temp, "fdd_%02i_turbo", c + 1);
         if (fdd_get_turbo(&drives[c]) == 0)
@@ -5718,7 +5930,7 @@ save_floppy_and_cdrom_drives(void)
 
         sprintf(temp, "cdrom_%02i_type", c + 1);
         char *tn = cdrom_get_internal_name(cdrom_get_type(c));
-        if ((cdrom[c].bus_type == 0) || (cdrom[c].bus_type == CDROM_BUS_MITSUMI) || !strcmp(tn, "86cd"))
+        if ((cdrom[c].bus_type == 0) || !strcmp(tn, "86cd"))
             ini_section_delete_var(cat, temp);
         else
             ini_section_set_string(cat, temp, tn);
@@ -5802,6 +6014,8 @@ save_floppy_and_cdrom_drives(void)
         else
             save_image_file(cat, temp, cdrom[c].image_path);
 
+        save_playlist(cat, "cdrom", MEDIA_CDROM, c, cdrom[c].bus_type != 0);
+
         for (int i = 0; i < MAX_PREV_IMAGES; i++) {
             sprintf(temp, "cdrom_%02i_image_history_%02i", c + 1, i + 1);
             if ((cdrom[c].image_history[i] == 0) || strlen(cdrom[c].image_history[i]) == 0)
@@ -5870,7 +6084,7 @@ save_other_removable_devices(void)
             ini_section_set_string(cat, temp, hdd_lpt_bridge_get_internal_name(rdisk_drives[c].lpt_bridge));
 
         sprintf(temp, "rdisk_%02i_image_path", c + 1);
-        if ((rdisk_drives[c].bus_type == 0) || (strlen(rdisk_drives[c].image_path) == 0) || rdisk_drives[c].folder_image)
+        if ((rdisk_drives[c].bus_type == 0) || (strlen(rdisk_drives[c].image_path) == 0))
             ini_section_delete_var(cat, temp);
         else
             save_image_file(cat, temp, rdisk_drives[c].image_path);
@@ -5919,7 +6133,7 @@ save_other_removable_devices(void)
         }
 
         sprintf(temp, "mo_%02i_image_path", c + 1);
-        if ((mo_drives[c].bus_type == 0) || (strlen(mo_drives[c].image_path) == 0) || mo_drives[c].folder_image)
+        if ((mo_drives[c].bus_type == 0) || (strlen(mo_drives[c].image_path) == 0))
             ini_section_delete_var(cat, temp);
         else
             save_image_file(cat, temp, mo_drives[c].image_path);

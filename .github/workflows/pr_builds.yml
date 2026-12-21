@@ -155,6 +155,7 @@ jobs:
             -D DYNAREC=ON -D QT=ON \
             -D CMAKE_C_COMPILER_LAUNCHER=ccache \
             -D CMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -D CMAKE_COMPILE_WARNING_AS_ERROR=ON \
             -D BUILD_TYPE=alpha -D "EMU_BUILD=GitHub build $BUILD_ID" || status=$?
 
           # Like on Jenkins, status 50 means the macOS build succeeded but
