@@ -4958,6 +4958,87 @@ cdrom_insert(const uint8_t id)
         dev->insert(dev->priv);
 }
 
+/* The NEC CDR-251 is one ATAPI mechanism with four CD slots.
+ * Only the selected slot uses the standard 86Box CD-ROM backend.
+ */
+int
+cdrom_is_nec_changer(const cdrom_t *dev)
+{
+    return (dev != NULL) &&
+           !strcmp(cdrom_get_internal_name(dev->type), "nec_251");
+}
+
+int
+cdrom_changer_select(const uint8_t id, const uint8_t slot)
+{
+    cdrom_t *dev = &cdrom[id];
+
+    if (!cdrom_is_nec_changer(dev) || (slot >= NEC_CHANGER_SLOTS))
+        return -1;
+
+    if ((dev->changer_slot == slot) && dev->changer_loaded)
+        return (dev->ops == NULL) ? 1 : 0;
+
+    cdrom_unload(dev);
+    dev->image_path[0] = '\0';
+    dev->changer_slot = slot;
+    dev->changer_loaded = 1;
+    dev->changer_changed[slot] = 0;
+
+    if (dev->changer_images[slot][0])
+        (void) cdrom_load(dev, dev->changer_images[slot], 1);
+
+    /* Guest-initiated slot changes do not generate unit attention. */
+    cdrom_media_changed(id);
+    return (dev->ops == NULL) ? 1 : 0;
+}
+
+void
+cdrom_changer_unload(const uint8_t id)
+{
+    cdrom_t *dev = &cdrom[id];
+    if (!cdrom_is_nec_changer(dev))
+        return;
+
+    cdrom_unload(dev);
+    dev->image_path[0] = '\0';
+    dev->changer_loaded = 0;
+    cdrom_media_changed(id);
+}
+
+int
+cdrom_changer_set_image(const uint8_t id, const uint8_t slot, const char *path)
+{
+    cdrom_t *dev = &cdrom[id];
+    int was_empty;
+
+    if (!cdrom_is_nec_changer(dev) || (slot >= NEC_CHANGER_SLOTS))
+        return -1;
+    if (path == NULL)
+        path = "";
+    if (strlen(path) >= sizeof(dev->changer_images[slot]))
+        return -1;
+    if (!strcmp(dev->changer_images[slot], path))
+        return 0;
+
+    was_empty = (dev->ops == NULL);
+    strcpy(dev->changer_images[slot], path);
+    dev->changer_changed[slot] = 1;
+    if (slot == dev->changer_slot) {
+        dev->changer_loaded = 0;
+        (void) cdrom_changer_select(id, slot);
+        dev->swapped = !was_empty;
+        if (dev->insert) {
+            dev->insert(dev->priv);
+            if (was_empty && (dev->ops != NULL))
+                dev->insert(dev->priv);
+        }
+    } else
+        cdrom_media_changed(id);
+
+    return 0;
+}
+
 void
 cdrom_exit(const uint8_t id)
 {
@@ -5022,6 +5103,11 @@ cdrom_is_paused(const uint8_t id)
 int
 cdrom_mount(const uint8_t id, const char *path, UNUSED(int wp), int *left_out)
 {
+    if (cdrom_is_nec_changer(&cdrom[id])) {
+        if (left_out)
+            *left_out = 0;
+        return cdrom_changer_set_image(id, cdrom[id].changer_slot, path);
+    }
     cdrom_t  *dev       = &cdrom[id];
     const int was_empty = cdrom_is_empty(id);
     char      fn[MAX_IMAGE_PATH_LEN] = { 0 };
@@ -5071,6 +5157,10 @@ cdrom_mount(const uint8_t id, const char *path, UNUSED(int wp), int *left_out)
 void
 cdrom_eject(const uint8_t id)
 {
+    if (cdrom_is_nec_changer(&cdrom[id])) {
+        (void) cdrom_changer_set_image(id, cdrom[id].changer_slot, "");
+        return;
+    }
     if (cdrom[id].image_path[0] == 0x00)
         return;
 
