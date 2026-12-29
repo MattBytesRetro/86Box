@@ -23,10 +23,13 @@ add_library(dev OBJECT
     ast_readout.c
     board_led.c
     bugger.c
-    cartridge.c
+    cart_pcjr.c
+    cart_mindset.c
+    cart_media.c
     cassette.c
     clock_ics9xxx.c
     dell_jumper.c
+    gal16v8.c
     hasp.c
     hwm.c
     hwm_gl518sm.c
@@ -44,6 +47,7 @@ add_library(dev OBJECT
     mcamem.c
     isamem.c
     isamem_iab.c
+    isamem_ec1834.c
     isamem_everex.c
     isamem_sixpak286.c
     isarom.c
@@ -57,6 +61,7 @@ add_library(dev OBJECT
     kbc_ps2_m25.c
     kbc_tvis.c
     kbc_xt.c
+    kbc_ec1834.c
     keyboard.c
     keyboard_dev_at.c
     keyboard_dev_xt.c
@@ -65,6 +70,7 @@ add_library(dev OBJECT
     lpt.c
     lpt_bpck.c
     lpt_bpck_link.c
+    lpt_pc98.c
     lpt_bpfdd.c
     lpt_on26.c
     lpt_epia.c
@@ -77,6 +83,7 @@ add_library(dev OBJECT
     mouse_bus.c
     mouse_ibm7690_tablet.c
     mouse_microtouch_touchscreen.c
+    mouse_pc98.c
     mouse_elo_touchscreen.c
     mouse_ps2.c
     mouse_upc.c
@@ -87,19 +94,32 @@ add_library(dev OBJECT
     mouse_vaxmate.c
     novell_cardkey.c
     nec_mate_unk.c
+    pc98_board.c
+    pc98_bx4_xe10.c
+    pc98_dma.c
+    pc98_mbcfg.c
+    pc98_ppi.c
     pc98_ppi8255.c
+    pc98_rtc.c
+    pc98_sdip.c
+    pc98_timer.c
+    pcf8573.c
     pci_bridge.c
     postcard.c
     phoenix_486_jumper.c
     radisys_config.c
     serial_backend.c
+    serial_board_ask.c
+    serial_board_generic.c
     serial_board_ibm.c
     serial_board_pc98.c
+    serial_pc98.c
     serial_board_table.c
     serial_host.c
     serial_i8251.c
     serial_ns8250.c
     serial_scn26x1.c
+    serial_z80sio.c
     softpower_ibm5140.c
     smbus_ali7101.c
     smbus_piix4.c
@@ -113,6 +133,7 @@ add_library(dev OBJECT
     ../pcmcia/pcic_exca.c
     ../pcmcia/pcic_pd6722.c
     ../pcmcia/pcic_pd6729.c
+    ../pcmcia/pcic_vg469.c
     ../pcmcia/net_te100pc16.c
     ../pcmcia/pccard_cis.c
     ../pcmcia/pccard_mfc.c
@@ -122,7 +143,7 @@ add_library(dev OBJECT
 
 add_subdirectory(modem)
 
-if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
+if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC AND NOT WIN32)
     # Not every GCC ships libatomic (NetBSD's has the atomics built in).
     include(CheckCSourceCompiles)
     set(CMAKE_REQUIRED_LIBRARIES atomic)

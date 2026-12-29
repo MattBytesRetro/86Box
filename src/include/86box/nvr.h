@@ -128,7 +128,7 @@
 #define NVR_PC87307             (NVR_AT | FLAG_PC873XX_BANKS)
 #define NVR_ELT                 (NVR_IRQ_NONE | NVR_ADDR_ELT | NVR_CENTURY_ELT)
 #define NVR_RTC8088             (NVR_IRQ_CONFIG | NVR_ADDR_CONFIG | \
-                                 NVR_CENTURY_ALT | FLAG_NO_NMI | FLAG_FIXED_SIZE)
+                                 NVR_CENTURY_AT | FLAG_NO_NMI | FLAG_FIXED_SIZE)
 
 #ifdef _TIMER_H_
 /* Define a generic RTC/NVRAM device. */
@@ -156,6 +156,7 @@ extern int nvr_dosave;
 
 #ifdef EMU_DEVICE_H
 extern const device_t nvr_at_device;
+extern const device_t nvr_rtc8088_device;
 #endif
 
 extern void rtc_tick(void);
@@ -170,6 +171,7 @@ extern int   nvr_save(void);
 extern int  nvr_is_leap(int year);
 extern int  nvr_get_days(int month, int year);
 extern void nvr_time_sync(void);
+extern int  nvr_time_skipped(int (*matches)(void *priv), void *priv);
 extern void nvr_time_get(void *priv);
 extern void nvr_time_set(void *priv);
 extern void nvr_time_set_date(void *priv);

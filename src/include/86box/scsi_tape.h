@@ -16,7 +16,9 @@
 #ifndef EMU_SCSI_TAPE_H
 #define EMU_SCSI_TAPE_H
 
-#define TAPE_NUM           4
+#include <86box/media.h>
+
+#define TAPE_NUM           MEDIA_MAX_DRIVES
 #define TAPE_BUF_SIZE      65536
 #define TAPE_MAX_TRANSFER  0x00ffffffU
 #define TAPE_TIME          10.0
@@ -212,6 +214,7 @@ typedef struct tape_t {
     int                eot;            /* End-of-tape reached. */
     int                bot;            /* Beginning-of-tape. */
     int                filemark_pending; /* A filemark was just encountered. */
+    uint8_t            check_after_data; /* Finish the data phase with CHECK CONDITION. */
     uint8_t            active_partition; /* Selected logical partition. */
     uint8_t            aux_filemark;     /* Filemark follows auxiliary data. */
     uint8_t            aux_filemark_seen; /* Current position is past that mark. */

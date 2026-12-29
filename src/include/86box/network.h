@@ -214,6 +214,7 @@ extern netcard_t *network_attach(void *card_drv, uint8_t *mac, NETRXCB rx, NETSE
 extern netcard_t *network_attach_modem(void *card_drv, uint8_t *mac, NETRXCB rx);
 extern void       netcard_close(netcard_t *card);
 extern void       network_close(void);
+extern void       network_pre_reset(void);
 extern void       network_reset(void);
 extern int        network_available(void);
 extern void       network_tx(netcard_t *card, uint8_t *, int);
@@ -293,9 +294,6 @@ extern const device_t pcnet_am79c972_device;
 extern const device_t pcnet_am79c975_device;
 extern const device_t pcnet_am79c973_onboard_device;
 extern const device_t pcnet_am79c974_device;
-
-/* Modem */
-extern const device_t modem_device;
 
 /* LPT */
 extern const device_t pe1_device;

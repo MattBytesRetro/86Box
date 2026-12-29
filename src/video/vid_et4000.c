@@ -106,7 +106,7 @@ static const uint8_t crtc_mask[0x40] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0xff, 0xff, 0xff, 0x0f, 0xff, 0xff, 0xff, 0xff,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff
 };
 
 static video_timings_t timing_et4000_isa = { .type = VIDEO_ISA, .write_b = 3, .write_w = 3, .write_l = 6, .read_b = 5, .read_w = 5, .read_l = 10 };
@@ -687,6 +687,8 @@ et4000_recalctimings(svga_t *svga)
         svga->vsyncstart >>= shift;
         svga->vblankstart >>= shift;
         svga->dispend >>= shift;
+        /* svga->split already has the +1 of the line compare */
+        svga->split = ((svga->split - 1) >> shift) + 1;
     }
 
     if (svga->getclock == NULL) {
@@ -728,7 +730,7 @@ et4000_recalctimings(svga_t *svga)
 
         case 24:
             svga->hdisp /= 3;
-            svga->dots_per_clock /= 3;
+            svga->clocks_per_dot = 3;
             break;
 
         default:

@@ -37,6 +37,7 @@
 #include <86box/snd_mpu401.h>
 #include <86box/sound.h>
 #include <86box/plat_unused.h>
+#include "cpu.h"
 
 static uint32_t MPUClockBase[8] = { 48, 72, 96, 120, 144, 168, 192 };
 static uint8_t  cth_data[16]    = { 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 1, 1, 1, 0 };
@@ -353,7 +354,7 @@ MPU401_ReadStatus(mpu_t *mpu)
         ret |= STATUS_INPUT_NOT_READY;
     if (mpu->tx_ready_cb && !mpu->tx_ready_cb(mpu->tx_priv))
         ret |= STATUS_OUTPUT_NOT_READY;
-    if (!mpu->tx_cb && (mpu->tx.count >= mpu->tx_limit))
+    if (!mpu->tx_cb && (mpu->tx.count >= mpu->tx_limit) && !getenv("MPU_NOLIMIT"))
         ret |= STATUS_OUTPUT_NOT_READY;
 
     return ret;
@@ -809,7 +810,7 @@ MPU401_WriteData(mpu_t *mpu, uint8_t val)
     if (!mpu->intelligent || (mpu->mode == M_UART)) {
         if (mpu->tx_cb != NULL) {
             mpu->tx_cb(mpu->tx_priv, val);
-        } else if (mpu->tx.count < mpu->tx_limit) {
+        } else if ((mpu->tx.count < mpu->tx_limit) || getenv("MPU_NOLIMIT")) {
             midi_tx_write(&mpu->tx, val);
         }
         return;
@@ -1329,6 +1330,8 @@ mpu401_write(uint16_t addr, uint8_t val, void *priv)
 {
     mpu_t *mpu = (mpu_t *) priv;
 
+    cycles -= io_delay;
+
     /* mpu401_log("MPU401 Write Port %04X, val %x\n", addr, val); */
     switch (addr & 1) {
         case 0: /*Data*/
@@ -1351,6 +1354,8 @@ mpu401_read(uint16_t addr, void *priv)
 {
     mpu_t  *mpu = (mpu_t *) priv;
     uint8_t ret = 0;
+
+    cycles -= io_delay;
 
     switch (addr & 1) {
         case 0: /* Read Data */
@@ -1738,10 +1743,16 @@ mpu401_init(mpu_t *mpu, uint16_t addr, int irq, int mode, int receive_input)
         io_sethandler(0x2A20, 16,
                       NULL, NULL, NULL, imf_write, NULL, NULL, mpu);
 
-    /* Model a shift register and a holding register for guest writes.
-       Intelligent mode can generate whole tracks or a SysEx thru burst
-       internally without polling the host status register. */
-    mpu->tx_limit = 2;
+    /* Roland's MPU-401 firmware (1.5A) takes each host byte from its input
+       latch as soon as its main loop sees it and puts it into a 256-entry
+       transmit ring at 0800h, which holds 255 bytes; the SCI interrupt
+       sends them out. It leaves a byte in the latch, with the PC's
+       Output Not Ready bit set, only while that ring is full. With the
+       6801's transmit data and shift registers and the latch, 258 bytes
+       can be waiting before the PC sees Output Not Ready. Intelligent mode
+       can generate whole tracks or a SysEx thru burst internally without
+       polling the host status register. */
+    mpu->tx_limit = 258;
     midi_tx_init(&mpu->tx, mpu->tx_fifo, sizeof(mpu->tx_fifo), NULL, NULL);
     timer_add(&mpu->mpu401_event_callback, MPU401_Event, mpu, 0);
     timer_add(&mpu->mpu401_eoi_callback, MPU401_EOIHandler, mpu, 0);

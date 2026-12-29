@@ -91,6 +91,9 @@ if(WIN32)
     # Default value for the `WIN32` target property, which specifies whether
     # to build the application for the Windows GUI or console subsystem
     option(CMAKE_WIN32_EXECUTABLE "Build a Windows GUI executable" ON)
+
+    # Install the binary and runtime dependencies directly into the install prefix
+    option(WINDOWS_PORTABLE_INSTALL "Install 86Box and runtime dependencies into a standalone directory" ON)
 else()
     # Prefer dynamic builds everywhere else
     set(PREFER_STATIC OFF)
@@ -161,7 +164,6 @@ option(ENABLE_VSERVER_NETBEUI "Enable NetBEUI access to the virtual server over 
 option(ENABLE_VSERVER_IPX "Enable IPX access to the virtual server over PPP and Ethernet (implies ENABLE_VSERVER_SMB)" OFF)
 option(ENABLE_VSERVER_PPTP "Enable the virtual server's PPTP VPN endpoint (implies ENABLE_VSERVER_SMB)" OFF)
 option(ENABLE_VSERVER_FTP "Enable the read-only FTP server in the virtual network server" OFF)
-option(ENABLE_VSERVER_TFTP "Enable the read-only TFTP server in the virtual network server" OFF)
 option(ENABLE_VSERVER_RARP "Enable RARP replies for the SLiRP guest network adapter" OFF)
 option(ENABLE_VSERVER_BOOTP "Enable legacy BOOTP client compatibility in SLiRP DHCP" OFF)
 option(ENABLE_MODEM_RAW_CAPTURE "Log raw modem serial traffic and probe state (requires ENABLE_MODEM_LOG)" OFF)
@@ -227,7 +229,6 @@ endif()
 #
 #                      Option         Description                                Def.  Condition     Otherwise
 #                      ------         -----------                                ----  ------------  ---------
-cmake_dependent_option(G100           "Matrox Productiva G100"                   ON    "DEV_BRANCH"  OFF)
 cmake_dependent_option(SIO_DETECT     "Super I/O Detection Helper"               ON    "DEV_BRANCH"  OFF)
 cmake_dependent_option(VFIO           "Virtual Function I/O"                     ON    "DEV_BRANCH"  OFF)
 cmake_dependent_option(SOFTMODEM      "AC'97 Softmodem"                          ON    "DEV_BRANCH"  OFF)

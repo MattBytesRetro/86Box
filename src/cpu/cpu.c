@@ -35,6 +35,7 @@
 #include <86box/ini.h>
 #include <86box/config.h>
 #include <86box/machine.h>
+#include <86box/m_pc98.h>
 #include <86box/io.h>
 #include "x86_ops.h"
 #include "x86seg_common.h"
@@ -422,13 +423,38 @@ static int        cpu_clock_divider = 1;  /* clock divider set by the guest */
 static int        cpu_turbo_pressed = 1;  /* state of the turbo button in effect */
 static ATOMIC_INT cpu_turbo_button  = 1;  /* state of the turbo button, set by the UI thread */
 
-/* Point cpu_s at the current CPU, or at a copy of it with a lower clock if
-   the guest or the turbo button slows it down. */
+static int
+cpu_da_panel_mode(int machine_id)
+{
+    if (machines[machine_id].init != machine_pc9801da_init)
+        return 0;
+
+    const int mode = config_get_int(machines[machine_id].device->name, "cpu_clock", PC98_DA_MODE_20);
+    return (mode == PC98_DA_MODE_16 || mode == PC98_DA_MODE_V) ? mode : PC98_DA_MODE_20;
+}
+
+uint32_t
+cpu_board_speed(int machine_id, const cpu_family_t *family, const CPU *c)
+{
+    /* V keeps the installed CPU. Use the 16 MHz bus as an approximation
+       until the extra slowdown in this mode is better understood. */
+    const int mode = cpu_da_panel_mode(machine_id);
+    if (mode)
+        return (uint32_t) (pc98_da_board_mhz(mode) * 1000000 * c->multi);
+
+    const uint32_t board = machine_pc98_cpu_board_speed(machine_id, family->internal_name, c->rspeed, c->multi);
+
+    return board ? board : c->rspeed;
+}
+
+/* Point cpu_s at the current CPU, or at a copy of it with a different clock
+   if the board runs it off its rated clock, or the guest or the turbo button
+   slows it down. */
 static void
 cpu_select_clock(void)
 {
     const CPU *base  = &cpu_f->cpus[cpu_effective];
-    uint32_t   speed = base->rspeed / cpu_clock_divider;
+    uint32_t   speed = cpu_board_speed(machine, cpu_f, base) / cpu_clock_divider;
 
     if ((base->cpu_type < CPU_286) && (!cpu_turbo || !cpu_turbo_pressed) && (speed > CPU_XT_SLOW_SPEED))
         speed = CPU_XT_SLOW_SPEED;
@@ -664,25 +690,6 @@ cpu_get_family(const char *internal_name)
     return NULL;
 }
 
-static int
-cpu_is_486_upgrade(const cpu_family_t *cpu_family, const CPU *cpu_s)
-{
-    const char *family   = cpu_family->internal_name;
-    const int   intel_sx = !strcmp(family, "i486sx") && cpu_s->cpu_type == CPU_i486SX;
-    const int   intel_dx = (!strcmp(family, "i486dx") || !strcmp(family, "i486dx2")) && cpu_s->cpu_type == CPU_i486DX;
-    /* Intel DX4 uses the SL-enhanced core in the catalogue. Admit
-       that requested family, but not the other enhanced families. */
-    const int      intel_dx4        = !strcmp(family, "idx4") && cpu_s->cpu_type == CPU_i486DX_SLENH;
-    const int      amd_sx           = !strcmp(family, "am486sx") && cpu_s->cpu_type == CPU_Am486SX;
-    const int      amd_dx           = (!strcmp(family, "am486dx") || !strcmp(family, "am486dx2") || !strcmp(family, "am486dx4")) && cpu_s->cpu_type == CPU_Am486DX;
-    const double   expected_multi   = (intel_dx4 || !strcmp(family, "am486dx4")) ? 3.0
-                                    : (!strcmp(family, "i486dx2") || !strcmp(family, "am486dx2")) ? 2.0
-                                                                                                  : 1.0;
-    const uint32_t expected_package = !strcmp(family, "am486dx4") ? CPU_PKG_SOCKET3 : CPU_PKG_SOCKET1;
-
-    return (intel_sx || intel_dx || intel_dx4 || amd_sx || amd_dx) && (cpu_family->package & expected_package) && cpu_s->multi == expected_multi && cpu_s->rspeed >= 16000000 && cpu_s->rspeed <= 100000000;
-}
-
 uint8_t
 cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
 {
@@ -701,22 +708,30 @@ cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
     if (machine_s->init == machine_pc9801vx_init && ((cpu_s->rspeed != 8000000 && cpu_s->rspeed != 10000000) || cpu_s->multi != 1.0))
         return 0;
 
-    if (machine_s->init == machine_pc9801da_init) {
-        const device_t *cfg_device = machine_get_device(machine);
-        const int       upgraded   = cfg_device && config_get_int(cfg_device->name, "skip_timer_checks", 0);
+    /* The EC 1834 runs its K1810WM86 at 4.9152 MHz. The bus tolerance can't
+       tell that from the Mazovia 1016's 4.77 MHz. */
+    if ((cpu_family->package & CPU_PKG_8086_MAZOVIA) &&
+        ((machine_s->init == machine_xt_ec1834_init) != (cpu_s->rspeed == 4915200)))
+        return 0;
 
-        /* Keep the DA's 486 upgrade path gated by the same option as before;
-           386SX and SX-package upgrades are excluded by the machine table. */
-        if (upgraded && cpu_is_486_upgrade(cpu_family, cpu_s))
-            return 1;
+    if (machine_s->init == machine_pc9801da_init) {
+        if (!(cpu_family->package & machine_s->cpu.package))
+            return 0;
+
+        /* One speed per socket-compatible family. Use the lowest rated part
+           covering the selected clock (DLC, Am386DX and RapidCAD start at
+           25 MHz). DRx2 has native entries at both doubled clocks. */
+        const uint32_t clock = cpu_board_speed(machine, cpu_family, cpu_s);
+        return cpu_s->rspeed >= clock && (!cpu || cpu_family->cpus[cpu - 1].rspeed < clock);
     }
 
     if (machine_s->init == machine_pc9801bx4_init) {
-        /* NEC's BX4/U2 has DX2-66; Intel DX4-100 is its documented ODP.
+        /* NEC's BX4/U2 has DX2-66; Intel DX4-100 is its documented ODP, and
+         * the 83 MHz Pentium OverDrive (P24T) matches its 33 MHz bus.
          * Do not expose other Socket 3 CPUs merely because their package fits. */
-        const int dx2 = (!strcmp(cpu_family->internal_name, "i486dx2") || !strcmp(cpu_family->internal_name, "i486dx2_slenh")) && cpu_s->rspeed == 66666666 && cpu_s->multi == 2.0;
-        const int dx4 = !strcmp(cpu_family->internal_name, "idx4") && cpu_s->rspeed == 100000000 && cpu_s->multi == 3.0;
-        const int pentium_p24t = !strcmp(cpu_family->internal_name, "pentium_p24t") && cpu_s->rspeed == 62500000 && cpu_s->multi == 2.5;
+        const int dx2          = (!strcmp(cpu_family->internal_name, "i486dx2") || !strcmp(cpu_family->internal_name, "i486dx2_slenh")) && cpu_s->rspeed == 66666666 && cpu_s->multi == 2.0;
+        const int dx4          = !strcmp(cpu_family->internal_name, "idx4") && cpu_s->rspeed == 100000000 && cpu_s->multi == 3.0;
+        const int pentium_p24t = !strcmp(cpu_family->internal_name, "pentium_p24t") && (cpu_s->rspeed == 62500000 || cpu_s->rspeed == 83333333) && cpu_s->multi == 2.5;
         if (!(dx2 || dx4 || pentium_p24t))
             return 0;
     }
@@ -729,6 +744,37 @@ cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
         const int am486dx4 = !strcmp(cpu_family->internal_name, "am486dx4") && cpu_s->rspeed == 100000000 && cpu_s->multi == 3.0;
         const int pentium_p24t = !strcmp(cpu_family->internal_name, "pentium_p24t") && cpu_s->rspeed == 83333333 && cpu_s->multi == 2.5;
         if (!(idx4 || am486dx4 || pentium_p24t))
+            return 0;
+    }
+
+    if (machine_s->init == machine_pc9821an_init) {
+        /* The PC-9821An runs a 60 MHz bus and a 1.5x multiplier strap, with no
+         * board setting for either: a faster P54C dropped in still runs at
+         * 90 MHz.  Its 296-hole socket takes no 320-pin OverDrive.  These drop
+         * in: the stock P90, the IDT WinChip C6 and WinChip 2, which read the
+         * 1.5x strap as 4x (240 MHz; Asset Core's AC98D-240An sold the
+         * WinChip 2 for the An), and the AMD K5 PR90 (SSA/5) and PR120
+         * (5k86), which run at 90 MHz on it; an An owner reports booting a K5.
+         * Owners also fitted these on interposers, offered as 86Box offers
+         * slotkets: a P54C 120 or 150, or a K5 PR150 (105 MHz, 1.75x), on a
+         * multiplier interposer (MTC-40001), and a Cyrix 6x86 PR150+
+         * (120 MHz) on an A20 interposer (MTSA-M1T, PK-686P125).  Upgrades
+         * needing CPU speeds 86Box has no 60 MHz entry for are not offered. */
+        const int p54c = !strcmp(cpu_family->internal_name, "pentium_p54c") &&
+                         (((cpu_s->rspeed == 90000000) && (cpu_s->multi == 1.5)) ||
+                          ((cpu_s->rspeed == 120000000) && (cpu_s->multi == 2.0)) ||
+                          ((cpu_s->rspeed == 150000000) && (cpu_s->multi == 2.5)));
+        const int wc   = (!strcmp(cpu_family->internal_name, "winchip") || !strcmp(cpu_family->internal_name, "winchip2")) &&
+                         cpu_s->rspeed == 240000000 && cpu_s->multi == 4.0;
+        const int k5   = (!strcmp(cpu_family->internal_name, "k5_ssa5") || !strcmp(cpu_family->internal_name, "k5_5k86")) &&
+                         (((cpu_s->rspeed == 90000000) && (cpu_s->multi == 1.5)) ||
+                          ((cpu_s->rspeed == 105000000) && (cpu_s->multi == 1.75)));
+        const int cx   = !strcmp(cpu_family->internal_name, "cx6x86") && cpu_s->rspeed == 120000000 && cpu_s->multi == 2.0;
+        /* 66 MHz parts on interposers, run at 60 MHz times their multiplier
+         * (cpu_select_clock()); the interposer supplies their voltage. */
+        if (machine_pc98_cpu_board_speed(machine, cpu_family->internal_name, cpu_s->rspeed, cpu_s->multi))
+            return 1;
+        if (!(p54c || wc || k5 || cx))
             return 0;
     }
 
@@ -774,6 +820,11 @@ cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
     }
 
     bus_speed = cpu_s->rspeed / cpu_s->multi;
+
+    /* Require a documented bus limit for overclocked Pentium OverDrive profiles. */
+    if ((cpu_s->cpu_type == CPU_P24T) && (cpu_s->rspeed > 83333333) &&
+        (bus_speed > machine_s->cpu.max_bus))
+        return 0;
 
     /* Minimum bus speed with ~0.84 MHz (for 8086) tolerance. */
     if (machine_s->cpu.min_bus && (bus_speed < (machine_s->cpu.min_bus - 840907)))
@@ -860,6 +911,50 @@ cpu_family_is_eligible(const cpu_family_t *cpu_family, int machine)
     }
 
     return 0;
+}
+
+static uint32_t
+cpu_machine_base_package(int machine)
+{
+    switch (machines[machine].type) {
+        case MACHINE_TYPE_8088:
+            return CPU_PKG_8088 | CPU_PKG_80C88 | CPU_PKG_8088_EUROPC | CPU_PKG_8088_VTECH;
+        case MACHINE_TYPE_8086:
+            return CPU_PKG_8086 | CPU_PKG_8086_MAZOVIA | CPU_PKG_8086_VTECH;
+        case MACHINE_TYPE_186:
+            return CPU_PKG_186 | CPU_PKG_188;
+        case MACHINE_TYPE_286:
+            return CPU_PKG_286;
+        case MACHINE_TYPE_386SX:
+            return CPU_PKG_386SX;
+        case MACHINE_TYPE_386EX:
+            return CPU_PKG_386EX;
+        case MACHINE_TYPE_M6117:
+            return CPU_PKG_M6117;
+        case MACHINE_TYPE_486SLC:
+            return CPU_PKG_486SLC_IBM | CPU_PKG_486SLC;
+        case MACHINE_TYPE_386DX:
+        case MACHINE_TYPE_386DX_486:
+            return CPU_PKG_386DX | CPU_PKG_386DX_DESKPRO386;
+        case MACHINE_TYPE_SLOT1:
+        case MACHINE_TYPE_SLOT1_2:
+        case MACHINE_TYPE_SLOT1_370:
+            return CPU_PKG_SLOT1;
+        default:
+            return machines[machine].cpu.package;
+    }
+}
+
+/* True when the family belongs to the machine's base series, which is derived
+   from its machine type. A machine may also accept later families (e.g. a V30
+   on a 286 PC-9801VX), but default selection starts from the base series. */
+uint8_t
+cpu_family_is_base(const cpu_family_t *cpu_family, int machine)
+{
+    const uint32_t packages = machines[machine].cpu.package;
+    const uint32_t base     = cpu_machine_base_package(machine);
+
+    return (cpu_family->package & packages) && (cpu_family->package & base);
 }
 
 void
@@ -1365,6 +1460,8 @@ cpu_set(void)
     if ((machines[machine].init == machine_xt_ibm5550_init) ||
         (machines[machine].init == machine_xt_ibm5535_init))
         io_delay = 8;
+    else if (machines[machine].init == machine_xt_ibm5550m_init)
+        io_delay = 2;
     else if (is286) {
         io_delay = cpu_rom_prefetch_cycles;
         io_delay_multi = 1;
@@ -1879,7 +1976,7 @@ cpu_set(void)
             timing_jmp_pm_gate        = 45;
 
             if (cpu_s->cpu_type == CPU_386DX)
-                cpu_cache_ext_enabled = 1;
+                cpu_cache_ext_enabled = cpu_da_panel_mode(machine) != PC98_DA_MODE_V;
             break;
 
         case CPU_486SLC:
@@ -1962,7 +2059,7 @@ cpu_set(void)
 
             timing_misaligned = 3;
 
-            cpu_cache_ext_enabled = 1;
+            cpu_cache_ext_enabled = cpu_da_panel_mode(machine) != PC98_DA_MODE_V;
             break;
 
         case CPU_i486SX_SLENH:
@@ -2731,7 +2828,7 @@ cpu_set(void)
             } else
                 cpu_exec = exec386_2386;
     } else if (cpu_s->cpu_type >= CPU_286)
-        cpu_exec = exec386_2386;
+        cpu_exec = cpu_override_interpreter ? exec386 : exec386_2386;
     else if (is_nec && cpu_legacy_808x)
         cpu_exec = execvx0;
     else if (!is186 || is_nec)
@@ -2779,6 +2876,8 @@ cpu_set_isa_speed(int speed)
     if ((machines[machine].init == machine_xt_ibm5550_init) ||
         (machines[machine].init == machine_xt_ibm5535_init))
         io_delay = 8;
+    else if (machines[machine].init == machine_xt_ibm5550m_init)
+        io_delay = 2;
     else if (is286) {
         io_delay = cpu_rom_prefetch_cycles;
         io_delay_multi = 1;
@@ -4158,7 +4257,7 @@ amd_k_invalid_rdmsr:
                 /* Unknown, possibly paging-related; initial value is 0004h,
                    becomes 0008h once paging is enabled */
                 case 0x80000018:
-                        EAX = ((cr0 & (1 << 31)) ? 0x00000008 : 0x00000004);
+                        EAX = ((cr0 & (1u << 31)) ? 0x00000008 : 0x00000004);
                     break;
                 /* Floating point - last prefetched opcode
                    bits 10-8: low three bits of first byte of FP instruction
@@ -5419,7 +5518,7 @@ gxm_smar_update(void)
 {
     uint8_t code = arr[0xcf - 0xc4] & 0x0f;
 
-    cyrix.arr[3].base = (arr[0xcd - 0xc4] << 24) | (arr[0xce - 0xc4] << 16) | ((arr[0xcf - 0xc4] & 0xf0) << 8);
+    cyrix.arr[3].base = ((uint32_t) arr[0xcd - 0xc4] << 24) | (arr[0xce - 0xc4] << 16) | ((arr[0xcf - 0xc4] & 0xf0) << 8);
     /* 1111b is 4 KB, as 0001b is. */
     if (code == 0x0f)
         code = 0x01;
@@ -5676,7 +5775,7 @@ cpu_write(uint16_t addr, uint8_t val, UNUSED(void *priv))
         case 0xcd:
             if ((ccr5 & 0x20) || (!(ccr3 & CCR3_SMI_LOCK) || in_smm)) {
                 arr[cyrix_addr - 0xc4] = val;
-                cyrix.arr[3].base = (cyrix.arr[3].base & ~0xff000000) | (val << 24);
+                cyrix.arr[3].base = (cyrix.arr[3].base & ~0xff000000) | ((uint32_t) val << 24);
                 cyrix.smhr &= ~SMHR_VALID;
             }
             break;
@@ -5855,6 +5954,12 @@ cpu_update_waitstates(void)
             cpu_prefetch_width = 16;
         else
             cpu_prefetch_width = cpu_16bitbus ? 2 : 4;
+
+        /* V inhibits cache timing even after RESET or a guest CR0 write. */
+        if (cpu_da_panel_mode(machine) == PC98_DA_MODE_V) {
+            cpu_cache_int_enabled = 0;
+            cpu_cache_ext_enabled = 0;
+        }
 
         if (cpu_cache_int_enabled) {
             /* Disable prefetch emulation */

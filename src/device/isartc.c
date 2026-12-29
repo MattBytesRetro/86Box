@@ -1190,8 +1190,9 @@ static const device_config_t mplus2_config[] = {
         .selection      = {
             { "Disabled", -1 },
             { "IRQ2",      2 },
-            { "IRQ3",      3 },
+            { "IRQ4",      4 },
             { "IRQ5",      5 },
+            { "IRQ7",      7 },
             { ""             }
         },
     },
@@ -2012,6 +2013,7 @@ static const struct {
     { &mplus2_device   },
     { &mm58167_device  },
     { &iabclock_device },
+    { &nvr_rtc8088_device },
     { NULL             }
     // clang-format on
 };

@@ -451,52 +451,68 @@ timer_update_irq(nvr_t *nvr)
     if (irq || (local->irq_state != !!irq)) {
         if (irq) {
             nvr->regs[RTC_REGC] |= REGC_IRQF;
-            picintlevel(1 << nvr->irq, &local->irq_state);
+            if (nvr->irq >= 0)
+                picintlevel(1 << nvr->irq, &local->irq_state);
             if (local->smi_enable) {
                 smi_raise();
                 local->smi_status = 1;
             }
         } else {
             nvr->regs[RTC_REGC] &= ~REGC_IRQF;
-            picintclevel(1 << nvr->irq, &local->irq_state);
+            if (nvr->irq >= 0)
+                picintclevel(1 << nvr->irq, &local->irq_state);
         }
     }
+}
+
+/* Update the time registers with the current time from the internal clock.
+   Returns whether it is the time of the alarm. */
+static int
+time_update(void *priv)
+{
+    nvr_t         *nvr   = (nvr_t *) priv;
+    const local_t *local = (local_t *) nvr->data;
+    struct tm      tm;
+
+    nvr_time_get(&tm);
+
+    /*
+       The PS/2 century byte is ordinary battery-backed RAM maintained by
+       firmware, rather than a live RTC field.  Rewriting it every second
+       also corrupts the Model 70/80 reference-disk NVRAM test while it
+       exercises CMOS 0Eh-3Fh.
+
+       This is actually true for all the AT+ machines - the century byte
+       is ordinary batter-backed RAM.
+     */
+    const uint8_t old_cent = (local->cent == 0xff) ? 0x00 : nvr->regs[local->cent];
+    time_set(nvr, &tm);
+    if (local->cent != 0xff)
+        nvr->regs[local->cent] = old_cent;
+
+    /* The PC873xx's date and month alarms are relocatable, so its Super I/O
+       checks them. */
+    return check_alarm(nvr, RTC_SECONDS) && check_alarm(nvr, RTC_MINUTES) && check_alarm(nvr, RTC_HOURS) &&
+           ((local->bank_alarm != NULL) ? local->bank_alarm(local->bank_priv) :
+            (check_alarm_via(nvr, RTC_DOM, RTC_ALDAY) && check_alarm_via(nvr, RTC_MONTH, RTC_ALMONTH))) /* &&
+           check_alarm_via(nvr, RTC_DOM, RTC_ALDAY_SIS) && check_alarm_via(nvr, RTC_MONTH, RTC_ALMONTH_SIS) */;
 }
 
 /* Update the NVR registers from the internal clock. */
 static void
 timer_update(void *priv)
 {
-    nvr_t    *nvr   = (nvr_t *) priv;
-    local_t  *local = (local_t *) nvr->data;
-    struct tm tm;
+    nvr_t   *nvr   = (nvr_t *) priv;
+    local_t *local = (local_t *) nvr->data;
 
     if (local->ecount == (244ULL * TIMER_USEC)) {
+        /* An alarm in the time a sync with the host left out comes now. */
+        const int skipped = nvr_time_skipped(time_update, nvr);
+
         rtc_tick();
 
-        /* Get the current time from the internal clock. */
-        nvr_time_get(&tm);
-
-        /*
-           Update registers with the current time.  The PS/2 century byte is
-           ordinary battery-backed RAM maintained by firmware, rather than a
-           live RTC field.  Rewriting it every second also corrupts the Model
-           70/80 reference-disk NVRAM test while it exercises CMOS 0Eh-3Fh.
-
-           This is actually true for all the AT+ machines - the century byte
-           is ordinary batter-backed RAM.
-         */
-        const uint8_t old_cent = (local->cent == 0xff) ? 0x00 : nvr->regs[local->cent];
-        time_set(nvr, &tm);
-        if (local->cent != 0xff)
-            nvr->regs[local->cent] = old_cent;
-
-        /* Check for any alarms we need to handle. The PC873xx's date and
-           month alarms are relocatable, so its Super I/O checks them. */
-        if (check_alarm(nvr, RTC_SECONDS) && check_alarm(nvr, RTC_MINUTES) && check_alarm(nvr, RTC_HOURS) &&
-            ((local->bank_alarm != NULL) ? local->bank_alarm(local->bank_priv) :
-             (check_alarm_via(nvr, RTC_DOM, RTC_ALDAY) && check_alarm_via(nvr, RTC_MONTH, RTC_ALMONTH))) /* &&
-            check_alarm_via(nvr, RTC_DOM, RTC_ALDAY_SIS) && check_alarm_via(nvr, RTC_MONTH, RTC_ALMONTH_SIS) */) {
+        /* Update the registers and check for any alarms we need to handle. */
+        if (time_update(nvr) || skipped) {
             nvr->regs[RTC_REGC] |= REGC_AF;
             timer_update_irq(nvr);
         }
@@ -1396,4 +1412,131 @@ const device_t nvr_at_device = {
     .speed_changed = nvr_at_speed_changed,
     .force_redraw  = NULL,
     .config        = NULL
+};
+
+static void *
+nvr_rtc8088_init(const device_t *info)
+{
+    static rom_t rom;
+    const int    variant  = device_get_config_int("rom");
+    const uint32_t rom_addr = device_get_config_hex20("bios_addr");
+    static const char *const rom_names[] = {
+        "roms/rtc/glatick/GLaTICK_0.8.8_AT.ROM",
+        "roms/rtc/glatick/GLaTICK_0.8.8_AT_12H.ROM",
+        "roms/rtc/glatick/GLaTICK_0.8.8_AT_2x0.ROM",
+        "roms/rtc/glatick/GLaTICK_0.8.8_AT_2x0_12H.ROM"
+    };
+
+    if (rom_addr != 0x00000)
+        rom_init(&rom, rom_names[variant & 3], rom_addr, 0x0800, 0x7ff, 0, MEM_MAPPING_EXTERNAL);
+
+    return nvr_at_init(info);
+}
+
+static const device_config_t nvr_rtc8088_config[] = {
+  // clang-format off
+    {
+        .name           = "base",
+        .description    = "Address",
+        .type           = CONFIG_HEX16,
+        .default_string = NULL,
+        .default_int    = 0x0240,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "70H",  .value = 0x0070 },
+            { .description = "240H", .value = 0x0240 },
+            { .description = "2A0H", .value = 0x02a0 },
+            { .description = "2C0H", .value = 0x02c0 },
+            { .description = "340H", .value = 0x0340 },
+            { .description = "3A0H", .value = 0x03a0 },
+            { .description = "3C0H", .value = 0x03c0 },
+            { .description = ""                      }
+        },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "irq",
+        .description    = "IRQ",
+        .type           = CONFIG_SELECTION,
+        .default_string = NULL,
+        .default_int    = -1,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "Disabled", .value = -1 },
+            { .description = "IRQ2",     .value =  2 },
+            { .description = "IRQ5",     .value =  5 },
+            { .description = "IRQ7",     .value =  7 },
+            { .description = ""                      }
+        },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "rom",
+        .description    = "GLaTICK BIOS extension",
+        .type           = CONFIG_SELECTION,
+        .default_string = NULL,
+        .default_int    = 2,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "AT (70H, 240H, 2C0H), 24-hour",    .value = 0 },
+            { .description = "AT (70H, 240H, 2C0H), 12-hour",    .value = 1 },
+            { .description = "AT (240H, 2C0H), 24-hour",        .value = 2 },
+            { .description = "AT (240H, 2C0H), 12-hour",        .value = 3 },
+            { .description = ""                                  }
+        },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "bios_addr",
+        .description    = "BIOS address",
+        .type           = CONFIG_HEX20,
+        .default_string = NULL,
+        .default_int    = 0xcc000,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "Disabled", .value = 0x00000 },
+            { .description = "C800H",    .value = 0xc8000 },
+            { .description = "CA00H",    .value = 0xca000 },
+            { .description = "CC00H",    .value = 0xcc000 },
+            { .description = "CE00H",    .value = 0xce000 },
+            { .description = "D000H",    .value = 0xd0000 },
+            { .description = "D200H",    .value = 0xd2000 },
+            { .description = "D400H",    .value = 0xd4000 },
+            { .description = "D600H",    .value = 0xd6000 },
+            { .description = "D800H",    .value = 0xd8000 },
+            { .description = "DA00H",    .value = 0xda000 },
+            { .description = "DC00H",    .value = 0xdc000 },
+            { .description = "DE00H",    .value = 0xde000 },
+            { .description = "E000H",    .value = 0xe0000 },
+            { .description = "E200H",    .value = 0xe2000 },
+            { .description = "E400H",    .value = 0xe4000 },
+            { .description = "E600H",    .value = 0xe6000 },
+            { .description = "E800H",    .value = 0xe8000 },
+            { .description = "EA00H",    .value = 0xea000 },
+            { .description = "EC00H",    .value = 0xec000 },
+            { .description = "EE00H",    .value = 0xee000 },
+            { .description = ""                           }
+        },
+        .bios           = { { 0 } }
+    },
+    { .name = "", .description = "", .type = CONFIG_END }
+  // clang-format on
+};
+
+const device_t nvr_rtc8088_device = {
+    .name          = "RTC8088 (DS12885) ISA RTC",
+    .internal_name = "rtc8088",
+    .flags         = DEVICE_ISA | DEVICE_SIDECAR,
+    .local         = NVR_RTC8088,
+    .init          = nvr_rtc8088_init,
+    .close         = nvr_at_close,
+    .reset         = nvr_at_reset,
+    .available     = NULL,
+    .speed_changed = nvr_at_speed_changed,
+    .force_redraw  = NULL,
+    .config        = nvr_rtc8088_config
 };

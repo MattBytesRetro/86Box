@@ -821,6 +821,9 @@ verite_vga_in(uint16_t port, void *priv)
             return v->vga_trap_control;
         return 0xff;
     }
+    /* 3C7h reads the VGA's DAC state, not the Bt485's address register. */
+    if (port == 0x3c7)
+        return v->vga.svga.dac_status;
     if (port >= 0x3c6 && port <= 0x3c9)
         return bt48x_ramdac_in(port, 0, 0, v->ramdac, &v->vga.svga);
     return vga_in(port, &v->vga);
@@ -1213,7 +1216,7 @@ verite_init(const device_t *info)
         goto fail_board;
     pclog("V1000 RISC execution: %s\n", v->board.dynarec ? "dynamic recompiler" : "interpreter");
     if (profile.fabric_enabled)
-        pclog("V1000 experimental cache timing: %u-byte instruction and %u-byte data lines\n",
+        pclog("V1000 native cache timing: %u-byte instruction and %u-byte data lines\n",
               profile.fabric.i_line_bytes, profile.fabric.d_line_bytes);
     v->board.native_read_hook = verite_risc_read;
     v->board.native_stable_read = verite_risc_stable_read;
@@ -1305,7 +1308,7 @@ verite_close(void *priv)
 
 #define VERITE_COMMON_CONFIG \
     RDV86_DYNAREC_CONFIG \
-    { .name = "experimental_native_cache_timing", .description = "Model experimental RISC cache timing", \
+    { .name = "experimental_native_cache_timing", .description = "Model native RISC cache timing", \
       .type = CONFIG_BINARY | CONFIG_WARN_PERFORMANCE, .default_int = 0 }, \
     RDV86_RENDERING_CONFIG \
     RDV86_ADVANCED_CONFIG \

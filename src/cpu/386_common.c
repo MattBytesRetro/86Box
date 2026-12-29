@@ -192,11 +192,11 @@ int opcode_min_length[256] = { 2, 2, 2, 2, 2, 3, 1, 1, 2, 2, 2, 2, 2, 3, 1, 2,  
                            2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 2, 1, 1, 1, 1,   /* 0xex */
                            1, 1, 1, 1, 1, 1, 2, 2, 1, 1, 1, 1, 1, 1, 2, 2 }; /* 0xfx */
 
-/* 0 = no, 1 = always, 2 = depends on second opcode, 3 = depends on mod/rm */
-int lock_legal[256]    = { 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0, 2,   /* 0x0x */
-                           1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0, 0,   /* 0x1x */
-                           1, 1, 1, 1, 1, 1, 4, 0, 1, 1, 1, 1, 1, 1, 4, 0,   /* 0x2x */
-                           1, 1, 1, 1, 1, 1, 4, 0, 0, 0, 0, 0, 0, 0, 4, 0,   /* 0x3x */
+/* 0 = no, 1 = with memory, 2 = depends on second opcode, 3 = depends on mod/rm */
+int lock_legal[256]    = { 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 2,   /* 0x0x */
+                           1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0,   /* 0x1x */
+                           1, 1, 0, 0, 0, 0, 4, 0, 1, 1, 0, 0, 0, 0, 4, 0,   /* 0x2x */
+                           1, 1, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4, 0,   /* 0x3x */
                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,   /* 0x4x */
                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,   /* 0x5x */
                            0, 0, 0, 0, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0,   /* 0x6x */
@@ -220,7 +220,7 @@ int lock_legal_0f[256] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,   /* 
                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,   /* 0x7x */
                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,   /* 0x8x */
                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,   /* 0x9x */
-                           0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,   /* 0xax */
+                           0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,   /* 0xax */
                            1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0, 0,   /* 0xbx */
                            1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0,   /* 0xcx */
                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,   /* 0xdx */
@@ -228,7 +228,7 @@ int lock_legal_0f[256] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,   /* 
                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; /* 0xfx */
 
 /* (modrm >> 3) & 0x07 */
-int lock_legal_ba[8]   = { 0, 0, 0, 0, 1, 1, 1, 1 };
+int lock_legal_ba[8]   = { 0, 0, 0, 0, 0, 1, 1, 1 };
 
 /* (modrm >> 3) & 0x07 */
 int lock_legal_c7[8]   = { 0, 1, 0, 0, 0, 0, 0, 0 };
@@ -516,7 +516,7 @@ is_lock_legal(uint32_t fetchdat)
 
         legal = lock_legal[fetch_dat.b[0]];
         if (legal == 1)
-            legal = 1; // ((fetch_dat.b[1] >> 6) != 0x03);    /* reg is illegal */
+            legal = ((fetch_dat.b[1] >> 6) != 0x03);    /* reg is illegal */
         else if (legal == 2) {
             legal = lock_legal_0f[fetch_dat.b[1]];
             if (legal == 1)
@@ -679,6 +679,10 @@ smm_seg_load(x86seg *s)
         s->checked = s->seg ? 1 : 0;
     else
         s->checked = 1;
+
+    /* A null data segment is saved with the base its load gave it */
+    s->null_sel = (s != &cpu_state.seg_cs) && (s != &cpu_state.seg_ss) && (cr0 & 1) && !(cpu_state.eflags & VM_FLAG) &&
+                  !(s->seg & 0xfffc) && (s->base == 0xffffffff);
 
     if (s == &cpu_state.seg_cs)
         set_use32(s->ar_high & 0x40);
@@ -1502,10 +1506,60 @@ cyrix_smi_enabled(void)
     return ((ccr1 & (CCR1_USE_SMI | CCR1_SMAC)) == CCR1_USE_SMI) && (cyrix.arr[3].size > 0);
 }
 
+/* The Am486DXL/DXL2 dump their state at SMBASE, in the LOADALL386 image, and
+   leave SMM with 0F 07, which loads that image from ES:EDI. */
+#define AM486DXL_SMM_DWORDS 0x34
+
+static void
+smram_dump_desc_am486dxl(uint32_t *la, int ofs, const x86seg *s)
+{
+    la[ofs]     = (s->access << 8) | (s->ar_high << 16);
+    la[ofs + 1] = s->base;
+    la[ofs + 2] = s->limit;
+}
+
+static void
+smram_save_state_am486dxl(uint32_t *la, int in_hlt)
+{
+    la[0x00 / 4] = cr0;
+    la[0x04 / 4] = (cpu_state.eflags << 16) | cpu_state.flags;
+    la[0x08 / 4] = cpu_state.pc;
+    la[0x0c / 4] = EDI;
+    la[0x10 / 4] = ESI;
+    la[0x14 / 4] = EBP;
+    la[0x18 / 4] = ESP;
+    la[0x1c / 4] = EBX;
+    la[0x20 / 4] = EDX;
+    la[0x24 / 4] = ECX;
+    la[0x28 / 4] = EAX;
+    la[0x2c / 4] = dr[6];
+    la[0x30 / 4] = dr[7];
+    la[0x34 / 4] = tr.seg;
+    la[0x38 / 4] = ldt.seg;
+    la[0x3c / 4] = cpu_state.seg_gs.seg;
+    la[0x40 / 4] = cpu_state.seg_fs.seg;
+    la[0x44 / 4] = cpu_state.seg_ds.seg;
+    la[0x48 / 4] = cpu_state.seg_ss.seg;
+    la[0x4c / 4] = cpu_state.seg_cs.seg;
+    la[0x50 / 4] = cpu_state.seg_es.seg;
+    smram_dump_desc_am486dxl(la, 0x54 / 4, &tr);
+    smram_dump_desc_am486dxl(la, 0x60 / 4, &idt);
+    smram_dump_desc_am486dxl(la, 0x6c / 4, &gdt);
+    smram_dump_desc_am486dxl(la, 0x78 / 4, &ldt);
+    smram_dump_desc_am486dxl(la, 0x84 / 4, &cpu_state.seg_gs);
+    smram_dump_desc_am486dxl(la, 0x90 / 4, &cpu_state.seg_fs);
+    smram_dump_desc_am486dxl(la, 0x9c / 4, &cpu_state.seg_ds);
+    smram_dump_desc_am486dxl(la, 0xa8 / 4, &cpu_state.seg_ss);
+    smram_dump_desc_am486dxl(la, 0xb4 / 4, &cpu_state.seg_cs);
+    smram_dump_desc_am486dxl(la, 0xc0 / 4, &cpu_state.seg_es);
+    la[0xcc / 4] = !!in_hlt;
+}
+
 void
 enter_smm(int in_hlt)
 {
     uint32_t saved_state[SMM_SAVE_STATE_MAP_SIZE];
+    uint32_t am486dxl_state[AM486DXL_SMM_DWORDS];
     uint32_t smram_state = smbase + 0x10000;
     /* A MediaGX SMI taken in SMM, with SMI_NEST set: the state of SMM stays,
        only the header is new (3.11.9.1). */
@@ -1591,6 +1645,8 @@ enter_smm(int in_hlt)
 
     if (is_cxsmm) /* Cx6x86 */
         smram_save_state_cyrix(saved_state, in_hlt, cyrix_op, cyrix_rep);
+    else if (is_am486dxl) /* Am486DXL/DXL2 */
+        smram_save_state_am486dxl(am486dxl_state, in_hlt);
     else if (is_pentium || is_am486) /* Am486 / 5x86 / Intel P5 (Pentium) */
         smram_save_state_p5(saved_state, in_hlt);
     else if (is_k5 || is_k6) /* AMD K5 and K6 */
@@ -1612,7 +1668,7 @@ enter_smm(int in_hlt)
 
     cr4 = 0;
 
-    dr[7] = 0x400;
+    dr[7] = cpu_dr7_value(0);
     cpu_dr7_update();
 
     if (is_cxsmm) {
@@ -1635,12 +1691,13 @@ enter_smm(int in_hlt)
         smm_seg_load(&cpu_state.seg_cs);
         mem_held_release();
     } else {
-        cpu_state.pc             = 0x8000;
-        cpu_state.seg_ds.seg     = 0x00000000;
-        cpu_state.seg_ds.base    = 0x00000000;
-        cpu_state.seg_ds.limit   = 0xffffffff;
-        cpu_state.seg_ds.access  = 0x93;
-        cpu_state.seg_ds.ar_high = 0x80;
+        cpu_state.pc              = 0x8000;
+        cpu_state.seg_ds.seg      = 0x00000000;
+        cpu_state.seg_ds.base     = 0x00000000;
+        cpu_state.seg_ds.limit    = 0xffffffff;
+        cpu_state.seg_ds.access   = 0x93;
+        cpu_state.seg_ds.ar_high  = 0x80;
+        cpu_state.seg_ds.null_sel = 0;
 
         memcpy(&cpu_state.seg_es, &cpu_state.seg_ds, sizeof(x86seg));
         memcpy(&cpu_state.seg_ss, &cpu_state.seg_ds, sizeof(x86seg));
@@ -1685,6 +1742,9 @@ enter_smm(int in_hlt)
         if (is_gxm) {
             writememl(0, smram_state - CYRIX_SMM_HEADER_GXM, saved_state[10]);
         }
+    } else if (is_am486dxl) {
+        for (uint8_t n = 0; n < AM486DXL_SMM_DWORDS; n++)
+            writememl(0, smbase + (n << 2), am486dxl_state[n]);
     } else {
         for (uint8_t n = 0; n < SMM_SAVE_STATE_MAP_SIZE; n++) {
             smram_state -= 4;
@@ -1809,6 +1869,9 @@ leave_smm(void)
             gxm.nested = nested;
             ccr4 |= CCR4_SMI_NEST;
         }
+    } else if (is_am486dxl) {
+        /* The handler's 0F 07 has loaded the image already. */
+        restart = readmeml(0, smbase + 0xcc) & 0xffff;
     } else {
         for (uint8_t n = 0; n < SMM_SAVE_STATE_MAP_SIZE; n++) {
             smram_state -= 4;
@@ -1829,7 +1892,9 @@ leave_smm(void)
     x386_common_log("New SMBASE: %08X (%08X)\n", saved_state[SMRAM_FIELD_P5_SMBASE_OFFSET], saved_state[66]);
     if (is_cxsmm) /* Cx6x86 */
         smram_restore_state_cyrix(saved_state);
-    else if (is_pentium || is_am486) { /* Am486 / 5x86 / Intel P5 (Pentium) */
+    else if (is_am486dxl) {
+        /* Restored by 0F 07 (opRSM_am486dxl()). */
+    } else if (is_pentium || is_am486) { /* Am486 / 5x86 / Intel P5 (Pentium) */
         smram_restore_state_p5(saved_state);
         restart = saved_state[SMRAM_FIELD_P5_AUTOHALT_RESTART] & 0xffff;
     } else if (is_k5 || is_k6) { /* AMD K5 and K6 */
@@ -2315,7 +2380,7 @@ sysenter(UNUSED(uint32_t fetchdat))
     codegen_flat_ss = codegen_wide_ss = 0;
 #endif
 
-    cpu_cur_status &= ~(CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTWIDESS | CPU_STATUS_V86);
+    cpu_cur_status &= ~(CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTWIDESS | CPU_STATUS_NOTWIDE0SS | CPU_STATUS_V86);
     cpu_cur_status |= (CPU_STATUS_USE32 | CPU_STATUS_STACK32 | CPU_STATUS_NOT64K /* | CPU_STATUS_PMODE*/);
     set_use32(1);
     set_stack32(1);
@@ -2400,7 +2465,7 @@ sysexit(UNUSED(uint32_t fetchdat))
     codegen_flat_ss = codegen_wide_ss = 0;
 #endif
 
-    cpu_cur_status &= ~(CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTWIDESS /* | CPU_STATUS_V86*/);
+    cpu_cur_status &= ~(CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTWIDESS | CPU_STATUS_NOTWIDE0SS /* | CPU_STATUS_V86*/);
     cpu_cur_status |= (CPU_STATUS_USE32 | CPU_STATUS_STACK32 | CPU_STATUS_PMODE);
     flushmmucache_ring3();
     set_use32(1);
@@ -2460,7 +2525,7 @@ syscall_op(UNUSED(uint32_t fetchdat))
     codegen_flat_ss = codegen_wide_ss = 0;
 #endif
 
-    cpu_cur_status &= ~(CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTWIDESS | CPU_STATUS_V86);
+    cpu_cur_status &= ~(CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTWIDESS | CPU_STATUS_NOTWIDE0SS | CPU_STATUS_V86);
     cpu_cur_status |= (CPU_STATUS_USE32 | CPU_STATUS_STACK32 | CPU_STATUS_PMODE | CPU_STATUS_NOT64K);
     set_use32(1);
     set_stack32(1);
@@ -2519,7 +2584,7 @@ sysret(UNUSED(uint32_t fetchdat))
     codegen_flat_ss = codegen_wide_ss = 0;
 #endif
 
-    cpu_cur_status &= ~(CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTWIDESS /* | CPU_STATUS_V86*/);
+    cpu_cur_status &= ~(CPU_STATUS_NOTFLATSS | CPU_STATUS_NOTWIDESS | CPU_STATUS_NOTWIDE0SS /* | CPU_STATUS_V86*/);
     cpu_cur_status |= (CPU_STATUS_USE32 | CPU_STATUS_STACK32 | CPU_STATUS_PMODE);
     flushmmucache_ring3();
     set_use32(1);

@@ -2407,8 +2407,8 @@ es1371_update(es137x_t *dev, int dac_nr)
     l >>= 1;
     r >>= 1;
 
-    l = (((l * dev->pcm_vol_l) >> 15) * dev->master_vol_l) >> 15;
-    r = (((r * dev->pcm_vol_r) >> 15) * dev->master_vol_r) >> 15;
+    l = ((((int64_t) l * dev->pcm_vol_l) >> 15) * dev->master_vol_l) >> 15;
+    r = ((((int64_t) r * dev->pcm_vol_r) >> 15) * dev->master_vol_r) >> 15;
 
     if (l < -32768)
         l = -32768;
@@ -3225,9 +3225,7 @@ es1371_init(const device_t *info)
 
     generate_es137x_filter();
 
-    ac97_codec       = &dev->codec;
-    ac97_codec_count = 1;
-    ac97_codec_id    = 0;
+    ac97_codec_attach(&dev->codec, 1);
     /* Let the machine decide the codec on onboard implementations. */
     if (!(info->local & 1)) {
         int codec = device_get_config_int("codec");

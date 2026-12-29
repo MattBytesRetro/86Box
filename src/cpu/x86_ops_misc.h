@@ -339,7 +339,7 @@ opF7_w_a16(uint32_t fetchdat)
             PREFETCH_RUN((cpu_mod == 3) ? timing_rr : timing_mm, 2, rmdat, (cpu_mod == 3) ? 0 : 1, 0, (cpu_mod == 3) ? 0 : 1, 0, 0);
             break;
         case 0x20: /*MUL AX,w*/
-            templ = AX * dst;
+            templ = (uint32_t) AX * dst;
             AX    = templ & 0xFFFF;
             DX    = templ >> 16;
             flags_rebuild();
@@ -453,7 +453,7 @@ opF7_w_a32(uint32_t fetchdat)
             PREFETCH_RUN((cpu_mod == 3) ? timing_rr : timing_mm, 2, rmdat, (cpu_mod == 3) ? 0 : 1, 0, (cpu_mod == 3) ? 0 : 1, 0, 1);
             break;
         case 0x20: /*MUL AX,w*/
-            templ = AX * dst;
+            templ = (uint32_t) AX * dst;
             AX    = templ & 0xFFFF;
             DX    = templ >> 16;
             flags_rebuild();
@@ -748,7 +748,9 @@ opLOCK(uint32_t fetchdat)
         return 0;
     cpu_state.pc++;
 
-    legal = is_lock_legal(fetchdat);
+    /* Prefixes after this one test the byte that follows them, too */
+    in_lock = 1;
+    legal   = is_lock_legal(fetchdat);
 
     ILLEGAL_ON(legal == 0);
 
@@ -963,12 +965,13 @@ static void
 loadall_load_segment(uint32_t addr, x86seg *s)
 {
     uint32_t segdat2 = readmemw(0, addr) |
-                       (readmemw(0, addr + 2) << 16);
+                       ((uint32_t) readmemw(0, addr + 2) << 16);
     s->base          = segdat2 & 0x00ffffff;
     s->access        = segdat2 >> 24;
     s->ar_high       = 0x00;
     s->limit         = readmemw(0, addr + 4);
     s->checked       = 0;
+    s->null_sel      = 0;
 #ifdef USE_DYNAREC
     if (s == &cpu_state.seg_ds)
         codegen_flat_ds = codegen_wide_ds = 0;
@@ -1052,6 +1055,7 @@ loadall386_load_segment(uint32_t addr, x86seg *s)
     s->base          = readmeml(0, addr + 4);
     s->limit         = readmeml(0, addr + 8);
     s->checked       = 0;
+    s->null_sel      = 0;
 #ifdef USE_DYNAREC
     if (s == &cpu_state.seg_ds)
         codegen_flat_ds = codegen_wide_ds = 0;
@@ -1199,6 +1203,23 @@ static int
 opRSM(UNUSED(uint32_t fetchdat))
 {
     if (in_smm) {
+        leave_smm();
+        if (smi_latched)
+            enter_smm(smm_in_hlt);
+        CPU_BLOCK_END();
+        return 0;
+    }
+    cpu_state.pc = cpu_state.oldpc;
+    x86illegal();
+    return 1;
+}
+
+/* The AMD Am486DXL/DXL2 leave SMM with 0F 07 (LOADALL386 from ES:EDI). */
+static int
+opRSM_am486dxl(uint32_t fetchdat)
+{
+    if (is_am486dxl && in_smm) {
+        opLOADALL386(fetchdat);
         leave_smm();
         if (smi_latched)
             enter_smm(smm_in_hlt);

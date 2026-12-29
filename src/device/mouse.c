@@ -151,6 +151,7 @@ static mouse_t tablet_devices[] = {
     { &tablet_internal_device           },
     { &mouse_mtouch_device              },
     { &mouse_cga_lightpen_device        },
+    { &mouse_ega_lightpen_device        },
     { &mouse_elo_device                 },
     { &mouse_ibm7690_touch_device       },
     { &mouse_pxl_380_device             },
@@ -174,6 +175,7 @@ static int             mouse_old_b;
 static void           *mouse_priv;
 static void           *mouse_ex_priv;
 static int             mouse_nbut;
+static int             tablet_nbut;
 static int             mouse_raw;
 static int (*mouse_dev_poll)(void *priv);
 static int (*mouse_poll_ex)(void *priv) = NULL;
@@ -502,40 +504,55 @@ tablet_timer_poll(UNUSED(void *priv))
 #endif
 }
 
-#if !defined(__x86_64__) && !defined(_M_X64) && !defined(__i386__) && !defined(_M_IX86)
+/* A flood of movement piles up faster than the reports can carry it, and the
+   guest's pointer then stays in a corner, deaf to later movement, until all of
+   it has gone out.  So what waits is limited to MOUSE_COORD_MAX, or to the
+   movement itself when that is bigger. */
+#define MOUSE_COORD_MAX 4096.0
+
 static void
-atomic_double_add(ATOMIC_DOUBLE *var, double val)
+mouse_add_coord(ATOMIC_DOUBLE *coord, double delta)
 {
-    double temp = atomic_load(var);
+    double old = ATOMIC_LOAD(*coord);
+    double sum = old + delta;
+    double max = MOUSE_COORD_MAX;
 
-    temp += val;
+    if (fabs(delta) > max)
+        max = fabs(delta);
+    /* A small movement after a big one must not cut the big one short. */
+    if (fabs(old) > max)
+        max = fabs(old);
 
-    atomic_store(var, temp);
+    if (sum > max)
+        sum = max;
+    else if (sum < -max)
+        sum = -max;
+
+    ATOMIC_STORE(*coord, sum);
 }
-#endif
 
 void
 mouse_scale_fx(double x)
 {
-    ATOMIC_DOUBLE_ADD(mouse_x, ((double) x) * mouse_sensitivity);
+    mouse_add_coord(&mouse_x, ((double) x) * mouse_sensitivity);
 }
 
 void
 mouse_scale_fy(double y)
 {
-    ATOMIC_DOUBLE_ADD(mouse_y, ((double) y) * mouse_sensitivity);
+    mouse_add_coord(&mouse_y, ((double) y) * mouse_sensitivity);
 }
 
 void
 mouse_scale_x(int x)
 {
-    ATOMIC_DOUBLE_ADD(mouse_x, ((double) x) * mouse_sensitivity);
+    mouse_add_coord(&mouse_x, ((double) x) * mouse_sensitivity);
 }
 
 void
 mouse_scale_y(int y)
 {
-    ATOMIC_DOUBLE_ADD(mouse_y, ((double) y) * mouse_sensitivity);
+    mouse_add_coord(&mouse_y, ((double) y) * mouse_sensitivity);
 }
 
 void
@@ -717,6 +734,15 @@ mouse_set_buttons(int buttons)
         mouse_nbut = buttons;
 }
 
+/* The same for tablets, touch screens and light pens, which are counted apart
+   from the mouse: only one of the two gets the host's buttons at a time. */
+void
+tablet_set_buttons(int buttons)
+{
+    if (tablet_nbut < buttons)
+        tablet_nbut = buttons;
+}
+
 void
 mouse_get_abs_coords(double *x_abs, double *y_abs)
 {
@@ -822,16 +848,20 @@ mouse_get_buttons(void)
    the thumb buttons take over, and once the guest can see those as well, there
    is no button left to spare and only the keyboard shortcut remains.
 
+   Only the device selected by mouse_input_mode counts, as the other one does
+   not get any buttons.
+
    The returned masks are mutually exclusive by construction.
  */
 int
 mouse_get_release_buttons(void)
 {
-    int ret = 0x00;
+    int nbut = (mouse_input_mode >= 1) ? tablet_nbut : mouse_nbut;
+    int ret  = 0x00;
 
-    if (mouse_nbut < 3)
+    if (nbut < 3)
         ret = MOUSE_RELEASE_MIDDLE;
-    else if (mouse_nbut < 5)
+    else if (nbut < 5)
         ret = MOUSE_RELEASE_THUMB;
 
     return ret;
@@ -938,6 +968,7 @@ mouse_close(void)
     mouse_priv     = NULL;
     mouse_ex_priv  = NULL;
     mouse_nbut     = 0;
+    tablet_nbut    = 0;
     mouse_dev_poll = NULL;
     mouse_poll_ex  = NULL;
 
@@ -958,5 +989,6 @@ mouse_init(void)
     mouse_type     = MOUSE_TYPE_NONE;
     mouse_priv     = NULL;
     mouse_nbut     = 0;
+    tablet_nbut    = 0;
     mouse_dev_poll = NULL;
 }

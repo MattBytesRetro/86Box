@@ -225,13 +225,19 @@ dword_remap(UNUSED(svga_t *svga), uint32_t in_addr)
     return ((in_addr << 2) & 0x3fff0) | ((in_addr >> 14) & 0xc) | (in_addr & ~0x3fffc);
 }
 
+/* PCI INTA is the VGA vertical retrace interrupt (CRTC 11h bits 4-5). It used to be
+   raised while old-mode SR0E bit 6 was clear and never dropped, which no Trident
+   document supports; a driver sharing the line (Oak's CD-ROM driver under Windows
+   3.11) then looped in its interrupt handler forever. */
 static void
-tgui_update_irqs(tgui_t *tgui)
+tgui_vert_int_update(svga_t *svga)
 {
+    tgui_t *tgui = (tgui_t *) svga->priv;
+
     if (!tgui->pci)
         return;
 
-    if (!(tgui->oldctrl1 & 0x40))
+    if (svga_vert_int_active(svga))
         pci_set_irq(tgui->pci_slot, PCI_INTA, &tgui->irq_state);
     else
         pci_clear_irq(tgui->pci_slot, PCI_INTA, &tgui->irq_state);
@@ -301,6 +307,28 @@ tgui_set_io(tgui_t *tgui)
     }
 }
 
+static double
+tgui_9400_clock(const tgui_t *tgui, int sel)
+{
+    static const double mhz[16] = { 25.175, 28.322, 44.9, 36.0, 57.272, 65.0, 50.35, 40.0, 88.0, 98.0, 118.8, 108.0, 72.0, 77.0, 80.0, 75.0 };
+    static const double div[4]  = { 1.0, 2.0, 4.0, 1.5 };
+
+    sel |= ((tgui->newctrl2 & 0x01) << 2) | ((tgui->oldctrl1 & 0x10) >> 1);
+    return mhz[sel & 15] * 1000000.0 / div[(tgui->newctrl2 >> 1) & 3];
+}
+
+/* The 9400CXi's 3DBh sets the clock select in Misc Output bits 2-3, SR0D (new) bit 0 and
+   SR0E (old) bit 4 at once. */
+static void
+tgui_9400_clock_select(tgui_t *tgui, uint8_t val)
+{
+    svga_t *svga = &tgui->svga;
+
+    svga->miscout  = (svga->miscout & ~0x0c) | ((val & 3) << 2);
+    tgui->newctrl2 = (tgui->newctrl2 & ~0x01) | ((val & 4) >> 2);
+    tgui->oldctrl1 = (tgui->oldctrl1 & ~0x10) | ((val & 8) << 1);
+}
+
 static void
 tgui_out(uint16_t addr, uint8_t val, void *priv)
 {
@@ -326,18 +354,21 @@ tgui_out(uint16_t addr, uint8_t val, void *priv)
                         tgui->oldctrl2 = val;
                     else
                         tgui->newctrl2 = val;
+                    if (tgui->type == TGUI_9400CXI)
+                        svga_recalctimings(svga);
                     break;
                 case 0xE:
                     if (tgui->oldmode) {
                         tgui->oldctrl1 = val;
-                        tgui_update_irqs(tgui);
-                        svga->write_bank = (tgui->oldctrl1) * 65536;
+                        svga->write_bank = (tgui->oldctrl1 & ~0x10) * 65536;
                     } else {
                         svga->seqregs[0xe] = val ^ 2;
                         svga->write_bank   = (svga->seqregs[0xe]) * 65536;
                     }
                     if (!(svga->gdcreg[0xf] & 1))
                         svga->read_bank = svga->write_bank;
+                    if (tgui->type == TGUI_9400CXI)
+                        svga_recalctimings(svga);
                     return;
 
                 case 0x5a:
@@ -415,13 +446,13 @@ tgui_out(uint16_t addr, uint8_t val, void *priv)
                         svga->read_bank = (svga->gdcreg[0xe]) * 65536;
                     else {
                         if (tgui->oldmode)
-                            svga->read_bank = (tgui->oldctrl1) * 65536;
+                            svga->read_bank = (tgui->oldctrl1 & ~0x10) * 65536;
                         else
                             svga->read_bank = (svga->seqregs[0xe]) * 65536;
                     }
 
                     if (tgui->oldmode)
-                        svga->write_bank = (tgui->oldctrl1) * 65536;
+                        svga->write_bank = (tgui->oldctrl1 & ~0x10) * 65536;
                     else
                         svga->write_bank = (svga->seqregs[0xe]) * 65536;
                     break;
@@ -480,6 +511,8 @@ tgui_out(uint16_t addr, uint8_t val, void *priv)
                 val = (svga->crtc[7] & ~0x10) | (val & 0x10);
             old                       = svga->crtc[svga->crtcreg];
             svga->crtc[svga->crtcreg] = val;
+            if (svga->crtcreg == 0x11)
+                svga_vert_int_crtc_write(svga);
             switch (svga->crtcreg) {
                 case 0x1e:
                     svga->vram_display_mask = (val & 0x80) ? tgui->vram_mask : 0x3ffff;
@@ -585,6 +618,8 @@ tgui_out(uint16_t addr, uint8_t val, void *priv)
 
         case 0x3DB:
             tgui->alt_clock = val;
+            if (tgui->type == TGUI_9400CXI)
+                tgui_9400_clock_select(tgui, val);
             svga_recalctimings(svga);
             return;
 
@@ -732,7 +767,7 @@ tgui_recalctimings(svga_t *svga)
     const tgui_t *tgui       = (tgui_t *) svga->priv;
     uint8_t       ger22lower = (tgui->accel.ger22 & 0xff);
     uint8_t       ger22upper = (tgui->accel.ger22 >> 8);
-    int           std_vga_clock = 1;
+    int           bus16;
     int           m = 0;
     int           n = 0;
     int           k = 0;
@@ -758,11 +793,21 @@ tgui_recalctimings(svga_t *svga)
         }
     }
 
+    /* The 96xx's 16-bit pixel bus in 256 colours (CR38 bit 0, the BIOS's 1280x1024):
+       two pixels a clock to the DAC, so a character clock is 16 pixels. */
+    bus16 = (tgui->type >= TGUI_9660) && (svga->bpp == 8) && (svga->gdcreg[5] & 0x40) &&
+            (svga->crtc[0x2a] & 0x40) && (svga->crtc[0x38] & 0x01);
+
     if ((tgui->type >= TGUI_9440) && (svga->bpp >= 24))
         svga->hdisp = (svga->crtc[1] + 1) << 3;
 
-    if (((svga->crtc[0x29] & 0x30) && (svga->bpp >= 15)) || !svga->rowoffset)
+    /* CR29 bit 4 is bit 8 of the offset, bit 5 (96xx) its bit 9, in every colour depth. */
+    if (svga->crtc[0x29] & 0x10)
         svga->rowoffset |= 0x100;
+    if ((tgui->type >= TGUI_9660) && (svga->crtc[0x29] & 0x20))
+        svga->rowoffset |= 0x200;
+    if (!svga->rowoffset)
+        svga->rowoffset = 0x100;
 
 #if 0
     pclog("BPP=%d, DataWidth=%02x, CRTC29 bit 4-5=%02x, pixbusmode=%02x, rowoffset=%02x, doublerowoffset=%x.\n", svga->bpp, svga->crtc[0x2a] & 0x40, svga->crtc[0x29] & 0x30, svga->crtc[0x38], svga->rowoffset, svga->gdcreg[0x2f] & 4);
@@ -806,6 +851,13 @@ tgui_recalctimings(svga_t *svga)
 
     svga->lowres = !(svga->crtc[0x2a] & 0x40);
 
+    if ((tgui->type >= TGUI_9440) && (svga->gdcreg[0x06] & 0x01) && !(svga->gdcreg[0x05] & 0x40) && (svga->gdcreg[0x0f] & 0x08)) {
+        /* GR0F bit 3 in 16 colours: 16 pixels a character clock (the 9660's and 9680's mode
+           106h, 1280x1024); the clock below makes the line last twice as long. */
+        svga->hdisp <<= 1;
+        svga->dots_per_clock <<= 1;
+    }
+
     if (tgui->type >= TGUI_9440) {
         // Bits 0-6: M
         // Bits 7-11: N
@@ -818,70 +870,32 @@ tgui_recalctimings(svga_t *svga)
             svga->clock = (cpuclock * (double) (1ULL << 32)) / (((m + 8) * 14318180.0) / ((n + 2) * (1 << k)));
         }
 
-        if ((svga->gdcreg[0xf] & 0x08) || (tgui->alt_clock & 0x20))
+        /* 3DBh bit 5 does not halve the pixel clock with the 16-bit pixel bus. */
+        if ((svga->gdcreg[0xf] & 0x08) || ((tgui->alt_clock & 0x20) && !bus16))
             svga->clock *= 2.0;
         else if (svga->gdcreg[0xf] & 0x40)
             svga->clock *= 3.0;
 
+        /* svga->clock is per pixel; with the 16-bit bus a character clock is 16 of them. */
+        if (bus16)
+            svga->clock *= 2.0;
+
         // pclog("GDCREGF=%02x, miscout=%02x.\n", svga->gdcreg[0xf] & 0x48, svga->miscout & 0x0c);
     } else {
-        //pclog("TGUI9400CXi: Clock double=%d.\n", (((svga->miscout >> 2) & 3) | ((tgui->newctrl2 << 2) & 4) | ((tgui->newctrl2 >> 3) & 8)));
-        switch (((svga->miscout >> 2) & 3) | ((tgui->newctrl2 << 2) & 4) | ((tgui->newctrl2 >> 3) & 8)) {
-            case 0x02:
-                svga->clock = (cpuclock * (double) (1ULL << 32)) / 44900000.0;
-                break;
-            case 0x03:
-                svga->clock = (cpuclock * (double) (1ULL << 32)) / 36000000.0;
-                break;
-            case 0x04:
-                svga->clock = (cpuclock * (double) (1ULL << 32)) / 57272000.0;
-                break;
-            case 0x05:
-                svga->clock = (cpuclock * (double) (1ULL << 32)) / 65000000.0;
-                break;
-            case 0x06:
-                svga->clock = (cpuclock * (double) (1ULL << 32)) / 50350000.0;
-                break;
-            case 0x07:
-                svga->clock = (cpuclock * (double) (1ULL << 32)) / 40000000.0;
-                break;
-            case 0x08:
-                svga->clock = (cpuclock * (double) (1ULL << 32)) / 88000000.0;
-                break;
-            case 0x09:
-                svga->clock = (cpuclock * (double) (1ULL << 32)) / 98000000.0;
-                break;
-            case 0x0a:
-                svga->clock = (cpuclock * (double) (1ULL << 32)) / 118800000.0;
-                break;
-            case 0x0b:
-                svga->clock = (cpuclock * (double) (1ULL << 32)) / 108000000.0;
-                break;
-            case 0x0c:
-                svga->clock = (cpuclock * (double) (1ULL << 32)) / 72000000.0;
-                break;
-            case 0x0d:
-                svga->clock = (cpuclock * (double) (1ULL << 32)) / 77000000.0;
-                break;
-            case 0x0e:
-                svga->clock = (cpuclock * (double) (1ULL << 32)) / 80000000.0;
-                break;
-            case 0x0f:
-                svga->clock = (cpuclock * (double) (1ULL << 32)) / 75000000.0;
-                break;
+        svga->clock = (cpuclock * (double) (1ULL << 32)) / tgui_9400_clock(tgui, (svga->miscout >> 2) & 3);
 
-            default:
-                std_vga_clock = 0;
-                break;
-        }
+        /* Mode 10Fh's line total is below the display's end and no register holds a ninth bit;
+           it is taken as a nine-bit counter, as on the 8900D. */
+        if (svga->htotal <= (svga->crtc[1] + 1))
+            svga->htotal += 256;
 
         if (svga->gdcreg[0xf] & 0x08) {
-            svga->htotal <<= 1;
+            /* 16 dots a character clock: the line lasts twice as long, but its count of
+               characters stays, as the blanking is compared with it. */
+            svga->multiplier *= 2.0;
             svga->hdisp <<= 1;
             svga->hdisp_time <<= 1;
             svga->dots_per_clock <<= 1;
-            if (std_vga_clock)
-                svga->clock /= 2.0;
         }
     }
 
@@ -896,16 +910,10 @@ tgui_recalctimings(svga_t *svga)
                         svga->dispend += 2;
                 }
                 if (tgui->type >= TGUI_9660) {
-                    switch (svga->vdisp) {
-                        case 1024:
-                        case 1200:
-                            svga->htotal <<= 1;
-                            svga->hdisp <<= 1;
-                            svga->hdisp_time <<= 1;
-                            svga->dots_per_clock <<= 1;
-                            break;
-                        default:
-                            break;
+                    if (bus16) {
+                        /* 16 pixels a character clock. */
+                        svga->hdisp <<= 1;
+                        svga->dots_per_clock <<= 1;
                     }
 #if OLD_CODE
                     if (svga->dispend == ((1024 >> 1) - 2))
@@ -922,7 +930,7 @@ tgui_recalctimings(svga_t *svga)
                     }
 #endif
 
-                    if (ger22upper & 0x80) {
+                    if ((ger22upper & 0x80) && !bus16) {
                         svga->htotal <<= 1;
                         svga->hdisp <<= 1;
                         svga->hdisp_time <<= 1;
@@ -957,7 +965,7 @@ tgui_recalctimings(svga_t *svga)
                 svga->render = svga_render_24bpp_highres;
                 if (tgui->type < TGUI_9440) {
                     svga->hdisp /= 3;
-                    svga->dots_per_clock /= 3;
+                    svga->clocks_per_dot = 3;
                 }
                 break;
             case 32:
@@ -969,6 +977,21 @@ tgui_recalctimings(svga_t *svga)
 
             default:
                 break;
+        }
+    } else if ((tgui->type < TGUI_9440) && (svga->gdcreg[5] & 0x40) && (svga->bpp > 8)) {
+        /* The 9400CXi's 320x200 modes (10Dh-10Fh) without paging: a pixel takes the DAC's two
+           or three clocks here too. */
+        svga->clocks_per_dot = (svga->bpp == 24) ? 3 : 2;
+        svga->hdisp /= svga->clocks_per_dot;
+        if (!(svga->crtc[9] & 0x9f)) {
+            /* Its own 512x480 (70h, 71h) and 640x400 (72h, 73h): not double-scanned, so a pixel is
+               not drawn twice across either. */
+            svga->hdisp >>= 1;
+            svga->dots_per_clock >>= 1;
+            if (svga->bpp == 24)
+                svga->render = svga_render_24bpp_highres;
+            else
+                svga->render = (svga->bpp == 16) ? svga_render_16bpp_highres : svga_render_15bpp_highres;
         }
     }
 
@@ -4326,6 +4349,9 @@ tgui_init(const device_t *info)
 
     if (tgui->type == TGUI_9400CXI)
         svga->ramdac = device_add(&tkd8001_ramdac_device);
+
+    if (tgui->pci)
+        svga->vert_int_update = tgui_vert_int_update;
 
     mem_mapping_add(&tgui->linear_mapping, 0, 0, svga_read_linear, svga_readw_linear, svga_readl_linear, tgui_accel_write_fb_b, tgui_accel_write_fb_w, tgui_accel_write_fb_l, NULL, MEM_MAPPING_EXTERNAL, svga);
     mem_mapping_add(&tgui->accel_mapping, 0, 0, tgui_accel_read, tgui_accel_read_w, tgui_accel_read_l, tgui_accel_write, tgui_accel_write_w, tgui_accel_write_l, NULL, MEM_MAPPING_EXTERNAL, tgui);

@@ -450,6 +450,10 @@
 #define RAGE128_CRTC_INTERLACE_EN     (1 << 1)
 #define RAGE128_CRTC_PIX_WIDTH_SHIFT  8          /* [10:8] 1=4 2=8 3=15 4=16 5=24 6=32 bpp */
 #define RAGE128_CRTC_CUR_EN           (1 << 16)
+#define RAGE128_CRTC_VSTATUS_VBLANK   (1 << 17)  /* 1 = VGA_VSTATUS ends with vertical
+                                                    blank, 0 = at vcount = vtotal */
+#define RAGE128_CRTC_ADDR_AT_VSYNC    (1 << 18)  /* DISP_ADDR loads: 1 = at vsync start,
+                                                    0 = at vcount = vtotal */
 #define RAGE128_CRTC_EXT_DISP_EN      (1 << 24)  /* 0 = VGA, 1 = extended display */
 #define RAGE128_CRTC_EN               (1 << 25)  /* 0 = CRTC held in reset */
 #define RAGE128_CRTC_DISP_REQ_EN_B    (1 << 26)  /* active low: 1 = display requests disabled */
@@ -457,6 +461,7 @@
 #define RAGE128_CRTC_EXT_CNTL_DEFAULT 0x00200000 /* DFIFO_EXTSENSE = 1 */
 #define RAGE128_CRTC_XCRT_CNT_EN      (1 << 6)   /* VGA_XCRT_CNT_EN: extended CRTC address
                                                     counter */
+#define RAGE128_CRTC_VGA_XOVERSCAN    (1 << 0)   /* OVR_* borders in VGA modes */
 #define RAGE128_CRTC_VGA_ATI_LINEAR   (1 << 3)
 #define RAGE128_VGA_BLINK_RATE_SHIFT  1          /* [2:1] frames per VGA blink */
 #define RAGE128_CRTC_HSYNC_DIS        (1 << 8)
@@ -1466,8 +1471,8 @@
 #define RAGE128_MISC_3D_STATE_CNTL   0x1ca0 /* alpha reference, blend factors, fog table
                                                select (RRG: MISC_3D_STATE_CNTL_REG,
                                                p. 3-256 / PDF 274) */
-#define RAGE128_TEX_CLR_CMP_CLR_C    0x1ca4
-#define RAGE128_TEX_CLR_CMP_MSK_C    0x1ca8
+#define RAGE128_TEX_CLR_CMP_CLR_C    0x1ca4 /* the same registers as 0x1a24 and */
+#define RAGE128_TEX_CLR_CMP_MSK_C    0x1ca8 /* 0x1a28 (modeled) */
 #define RAGE128_FOG_COLOR_C          0x1cac /* blue [7:0], green [15:8], red [23:16] */
 #define RAGE128_PRIM_TEX_CNTL_C      0x1cb0
 #define RAGE128_PRIM_TEX_COMBINE_CNTL_C 0x1cb4
@@ -1495,7 +1500,8 @@
    driver writes the starting entry to the index register's [7:0], with
    bit 12 set (0x1000 for entry 0), then streams 256 entries of
    0x00RRGGBB to the data register, which advances the entry after each
-   write. */
+   write. Bits [13:12] of the index register pick how an entry is cut to
+   the 16 bits the palette holds (r3d_palette_store). */
 #define RAGE128_TEX_PALETTE_INDEX    0x1968
 #define RAGE128_TEX_PALETTE_DATA     0x196c
 

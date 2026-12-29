@@ -76,6 +76,7 @@ void          *codegen_gpf_rout;
 void          *codegen_ss_rout;
 int            cpu_block_end;
 int            max_version_refcount;
+int            codegen_reg_in_place;
 int            mem_a20_reset_line;
 int            mem_a20_reset_line_fetch;
 int            timing_rr, timing_mr, timing_rm, timing_mm, timing_bnt, timing_int;
@@ -96,8 +97,8 @@ codegen_addr_bound(ir_data_t *ir, int addr_reg, uint32_t *bound, int *is_const)
 {
     (void) ir;
     (void) addr_reg;
-    (void) bound;
-    (void) is_const;
+    *bound    = 0;
+    *is_const = 0;
     return 0;
 }
 

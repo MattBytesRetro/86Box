@@ -103,8 +103,6 @@ static const NETWORK_CARD net_cards[] = {
     { &wd8003e_device             },
     { &wd8003eb_device            },
     { &wd8013ebt_device           },
-    /* COM */
-    { &modem_device               },
     /* LPT */
     { &plip_device                },
     { &pe1_device                 },
@@ -563,8 +561,7 @@ network_attach_internal(void *card_drv, uint8_t *mac, NETRXCB rx,
 
     const char *nic_name = internal_modem ? "modem"
                            : network_card_get_internal_name(net_cards_conf[net_card_current].device_num);
-    if ((internal_modem || !strcmp(nic_name, "modem") || !strcmp(nic_name, "plip"))
-        && (net_type >= NET_TYPE_PCAP)) {
+    if ((internal_modem || !strcmp(nic_name, "plip")) && (net_type >= NET_TYPE_PCAP)) {
         /* Force SLiRP here. Modem and PLIP only operate on non-Ethernet frames. */
         net_type = NET_TYPE_SLIRP;
     }
@@ -687,6 +684,21 @@ network_close(void)
 }
 
 /*
+ * Prepare for a hard reset, before the machine is initialized.
+ *
+ * An on-board controller is attached with the machine, and it is the first
+ * network card. After the previous network_reset(), both numbers are still
+ * those that follow from the last card. The SLiRP networks are only counted
+ * from here, so that each card and modem gets one of its own.
+ */
+void
+network_pre_reset(void)
+{
+    net_card_current = 0;
+    slirp_card_num   = 2;
+}
+
+/*
  * Reset the network card(s).
  *
  * This function is called each time the system is reset,
@@ -700,7 +712,6 @@ network_reset(void)
     ui_sb_update_icon(SB_NETWORK, 0);
     ui_sb_update_icon_write(SB_NETWORK, 0);
 
-    slirp_card_num = 2;
 #ifdef ENABLE_NETWORK_LOG
     network_dump_mutex = thread_create_mutex();
 #endif

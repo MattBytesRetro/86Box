@@ -25,23 +25,30 @@
 #define EMU_VERSION_EX    "3.50" /* frozen due to IDE re-detection behavior on Windows */
 #endif
 
-#define CDROM_NUM                   8
+#include <86box/media.h>
 
-#define CD_STATUS_EMPTY             0
-#define CD_STATUS_DATA_ONLY         1
-#define CD_STATUS_DVD               2
-#define CD_STATUS_HDDVD             3
-#define CD_STATUS_BLURAY            9
-#define CD_STATUS_PAUSED            4
-#define CD_STATUS_PLAYING           5
-#define CD_STATUS_STOPPED           6
-#define CD_STATUS_PLAYING_COMPLETED 7
-#define CD_STATUS_HOLD              8
-#define CD_STATUS_HDDVD_REJECTED    16
-#define CD_STATUS_BLURAY_REJECTED   17
-#define CD_STATUS_DVD_REJECTED      18
-#define CD_STATUS_HAS_AUDIO         0xc
+#define CDROM_NUM                   MEDIA_MAX_DRIVES
+
+struct _device_;
+
+#define CD_STATUS_EMPTY              0
+#define CD_STATUS_DATA_ONLY          1
+#define CD_STATUS_DVD                2
+#define CD_STATUS_HDDVD              3
+#define CD_STATUS_BLURAY             4
+#define CD_STATUS_PAUSED             8
+#define CD_STATUS_PLAYING            9
+#define CD_STATUS_STOPPED           10
+#define CD_STATUS_PLAYING_COMPLETED 11
+#define CD_STATUS_HOLD              12
+#define CD_STATUS_DVD_REJECTED      16
+#define CD_STATUS_HDDVD_REJECTED    17
+#define CD_STATUS_BLURAY_REJECTED   18
+#define CD_STATUS_HAS_AUDIO          8
 #define CD_STATUS_MASK              0x3f
+/* A CD that has audio, playing or not: PAUSED to HOLD. */
+#define CD_STATUS_IS_AUDIO(status)  (((status) & CD_STATUS_MASK) >= CD_STATUS_PAUSED && \
+                                     ((status) & CD_STATUS_MASK) <= CD_STATUS_HOLD)
 
 #define CD_BLANK_NOT 0x00
 #define CD_BLANK_CDR 0x01
@@ -81,6 +88,9 @@
 #define CDROM_EMPTY              !dev->host_drive
 
 #define DVD_LAYER_0_SECTORS      0x00210558ULL
+
+/* What ops->read_dvd_structure() returns to end the command with an error. */
+#define CDROM_DVD_STRUCTURE_ERROR(key, asc) (-0x1000000 + ((key) << 16) + ((asc) << 8))
 
 #define RAW_SECTOR_SIZE          2352
 #define COOKED_SECTOR_SIZE       2048
@@ -129,8 +139,12 @@ enum {
     CDROM_BUS_SONY     = 15
 };
 
+/* Legacy Mitsumi configurations have no model and report D10. */
+#define CDROM_MITSUMI_DEFAULT "mitsumi_fx001d"
+
 #define BUS_TYPE_PHILIPS            CDROM_BUS_PHILIPS
 #define BUS_TYPE_HITACHI            CDROM_BUS_HITACHI
+#define BUS_TYPE_MITSUMI            CDROM_BUS_MITSUMI
 #define BUS_TYPE_MKE                CDROM_BUS_MKE
 #define BUS_TYPE_IDE                CDROM_BUS_ATAPI
 #define BUS_TYPE_SCSI               CDROM_BUS_SCSI
@@ -190,6 +204,9 @@ extern const struct cdrom_drive_types_s {
     const char   *inquiry_vendor;
     const char   *inquiry_model;
     const cdrom_media_speed_t media[CDROM_MEDIA_COUNT]; /**< Indexed by CDROM_MEDIA_*. */
+    const uint8_t single_sector_pio; /**< One logical block per DRQ for ATAPI PIO reads. */
+    const uint8_t audio_hold; /**< Repeat the last spiral turn in position reports after CD-DA playback. */
+    const uint8_t legacy_atapi; /**< Pre-ATAPI-standard behaviour: zero signature, packet-style IDENTIFY PACKET DEVICE, zero completion interrupt reason. */
 } cdrom_drive_types[];
 
 /* To shut up the GCC compilers. */
@@ -331,7 +348,9 @@ typedef struct cdrom {
     uint8_t            dvd_speed;   /* user-selected DVD speed for generic 86B_DVD */
     uint8_t            hd_speed;    /* user-selected HD (HD DVD/BD) speed for generics */
     uint8_t            restricted_capacity; /* 1 = enforce media size limits (default) */
-    uint8_t            cur_speed;
+    uint8_t            cur_speed;   /* in CD speeds */
+    uint8_t            disc_speed;  /* the speed the host set for the DVD, HD DVD or Blu-ray disc in
+                                       the drive, counted in that disc's own 1x; 0 = as fast as it goes */
 
     void              *priv;
 
@@ -405,6 +424,23 @@ typedef struct cdrom {
 
     subchannel_t      cached_subc;
     int               subc_sector;
+    uint8_t           pos_q[10];     /* Raw Q of the last ADR 1 (position) frame read. */
+    uint32_t          pos_q_lba;     /* Its sector. */
+    int               pos_q_valid;
+
+    /* CD audio playback. The emulation side owns the play position: it hands
+       the audio thread one sector per sector of emulated time, and the thread
+       only reads and plays it, publishing its position Q frame back. */
+    uint32_t          audio_sector;  /* Last sector handed to the audio thread, */
+    int               audio_handed;  /* if any since playback started or moved. */
+    uint32_t          audio_gen;     /* Bumped when playback starts or moves. */
+    uint32_t          audio_failed;  /* audio_gen + 1 of a sector the thread could not read, or 0. */
+    uint8_t           audio_raw[4096];  /* The audio thread's sector buffer. */
+    uint8_t           audio_q_lock;  /* Spinlock over audio_q*, taken with __atomic builtins. */
+    uint8_t           audio_q[10];   /* Raw Q of the last ADR 1 frame the audio thread played, */
+    uint32_t          audio_q_lba;   /* its sector */
+    uint32_t          audio_q_gen;   /* and audio_gen. */
+    int               audio_q_valid;
 
     int               audio_read;
     int               formed_mode2;
@@ -423,6 +459,9 @@ typedef struct cdrom {
     uint8_t           pd_one_lun;      /* 0 = TWO-LUN (default), 1 = ONE-LUN ("DOS mode") */
     uint8_t           pd_lun_1f_quirk; /* 0 = clean 0x7F on LUNs 2-7, 1 = LF-1195C 0x1F quirk */
     uint8_t           pd_wp;           /* 1 = PD cartridge write-protected */
+
+    const struct _device_ *interface_owner; /* Private interface owning this drive, or NULL. */
+    int               interface_owner_instance;
 } cdrom_t;
 
 extern cdrom_t cdrom[CDROM_NUM];
@@ -448,6 +487,7 @@ extern void            cdrom_get_inquiry_model(const int type, char *name, const
 extern char           *cdrom_get_revision(const int type);
 extern int             cdrom_get_scsi_std(const int type);
 extern int             cdrom_is_early(const int type);
+extern int             cdrom_is_legacy_atapi(const int type);
 extern int             cdrom_reads_media(const int type, const int media);
 extern int             cdrom_writes_media(const int type, const int media);
 extern int             cdrom_is_dvd(const int type);
@@ -465,6 +505,7 @@ extern int             cdrom_get_dvd_speed(const int type);
 extern int             cdrom_get_hd_speed(const int type);
 extern int             cdrom_get_write_speed(const int type);
 extern int             cdrom_media_is_cd(const cdrom_t *dev);
+extern int             cdrom_get_full_speed(const cdrom_t *dev);
 extern int             cdrom_get_active_speed(const cdrom_t *dev);
 extern int             cdrom_get_active_write_speed(const cdrom_t *dev);
 extern int             cdrom_get_inquiry_len(const int type);
@@ -494,6 +535,10 @@ extern int             cdrom_has_data(cdrom_t *dev);
 extern int             cdrom_is_pre(const cdrom_t *dev, const uint32_t lba);
 
 extern int             cdrom_audio_callback(cdrom_t *dev, int16_t *output, const int len);
+extern int32_t         cdrom_audio_advance(cdrom_t *dev, uint32_t *gen);
+extern int             cdrom_position_cached(const cdrom_t *dev);
+extern int             cdrom_audio_render(cdrom_t *dev, const int32_t lba, const uint32_t gen,
+                                          int16_t *output);
 extern uint8_t         cdrom_audio_play(cdrom_t *dev, const uint32_t pos, const uint32_t len, const int ismsf);
 extern uint8_t         cdrom_audio_track_search(cdrom_t *dev, const uint32_t pos,
                                                 const int type, const uint8_t playbit);

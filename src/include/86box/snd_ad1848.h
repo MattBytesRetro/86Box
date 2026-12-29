@@ -151,12 +151,15 @@ extern void ad1848_update(ad1848_t *ad1848);
 /* Feed interleaved host microphone and cabled Line In to the ADC ring. */
 extern void ad1848_capture_split(ad1848_t *ad1848, const int16_t *host,
                                  const int16_t *line, int frames, int input_rate);
+/* Microphone gain ahead of the ADC input selector: 10 with LMGE/RMGE set, else 1. */
+extern int  ad1848_mic_boost(const ad1848_t *ad1848, int channel);
 extern void ad1848_speed_changed(ad1848_t *ad1848);
 extern void ad1848_set_cd_audio_channel(void *priv, int channel);
 extern void ad1848_filter_cd_audio(int channel, double *buffer, void *priv);
 extern void ad1848_filter_channel(void* priv, int channel, double* out_l, double* out_r);
 extern void ad1848_update_cd_vol(ad1848_t *ad1848);
 extern void ad1848_get_input_gain(const ad1848_t *ad1848, int channel, double *l, double *r);
+extern void ad1848_set_fm_volume(ad1848_t *ad1848, int channel, uint8_t val, int internal);
 extern void ad1848_line_gain(void *priv, double *l, double *r);
 extern void ad1848_set_source(ad1848_t *ad1848, void *src);
 

@@ -98,6 +98,7 @@ QVector<QPair<QString, QString>> Preferences::languages = {
     { "cs-CZ",  "Čeština"                  },
     { "de-DE",  "Deutsch"                  },
     { "el-GR",  "Ελληνικά"                 },
+    { "en-CA",  "English (Canada)"         },
     { "en-GB",  "English (United Kingdom)" },
     { "en-US",  "English (United States)"  },
     { "es-ES",  "Español (España)"         },
@@ -256,6 +257,13 @@ Preferences::languageIdToCode(int id)
         return "system";
     }
     return languages[id].first;
+}
+
+QString
+Preferences::labelColon()
+{
+    const QString code = languageIdToCode(lang_id);
+    return (code == "system" ? sys_lang : code).startsWith("fr") ? " :" : ":";
 }
 
 void

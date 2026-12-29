@@ -5,6 +5,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(EMU_BUILD_NUM 0)
     configure_file(../../../src/include/86box/version.h.in
         ${CMAKE_CURRENT_BINARY_DIR}/include/86box/version.h)
+    # The OPN wrapper uses its resampler.
+    add_subdirectory(../../../src/sound/resid-fp resid-fp)
 endif()
 add_executable(pc98_sound_tests
     ../pc98_sound_test.c
@@ -19,6 +21,7 @@ add_executable(pc98_sound_tests
     ../../../src/sound/snd_pc98_26k.c
     ../../../src/sound/snd_pc98_86.c
     ../../../src/sound/snd_pc98_pcm.c
+    ../../../src/sound/snd_pc98_wsn.c
     ../../../src/sound/snd_pc98_opn.cpp
     ../../../src/sound/ymfm/ymfm_opn.cpp
     ../../../src/sound/ymfm/ymfm_ssg.cpp
@@ -27,6 +30,7 @@ add_executable(pc98_sound_tests
     ../../../src/sound/ymfm/ymfm_pcm.cpp
     ../../../src/sound/ymfm/ymfm_misc.cpp)
 target_include_directories(pc98_sound_tests PRIVATE ../../../src/include ${PROJECT_BINARY_DIR}/src/include ${CMAKE_CURRENT_BINARY_DIR}/include)
+target_link_libraries(pc98_sound_tests PRIVATE resid-fp)
 target_compile_features(pc98_sound_tests PRIVATE c_std_11 cxx_std_17)
 target_compile_definitions(pc98_sound_tests PRIVATE RELEASE_BUILD)
 if(MINGW)

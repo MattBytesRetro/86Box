@@ -35,6 +35,7 @@ add_executable(86Box
     acpi.c
     apm.c
     dma.c
+    dma_i8257.c
     ddma.c
     nmi.c
     pci_dummy.c
@@ -183,14 +184,17 @@ if(APPLE)
     set(CMAKE_FIND_FRAMEWORK LAST)
 
     # setting our compilation target to macOS 10.15 Catalina if targeting Qt6,
-    # macOS 10.14 Mojave for vulkan support, 10.13 High Sierra otherwise
-    if (USE_QT6)
-        set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15")
-    else()
-        if(MOLTENVK)
-            set(CMAKE_OSX_DEPLOYMENT_TARGET "10.14")
+    # macOS 10.14 Mojave for vulkan support, 10.13 High Sierra otherwise,
+    # unless a target was specified
+    if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+        if (USE_QT6)
+            set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15")
         else()
-            set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13")
+            if(MOLTENVK)
+                set(CMAKE_OSX_DEPLOYMENT_TARGET "10.14")
+            else()
+                set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13")
+            endif()
         endif()
     endif()
 endif()
@@ -220,10 +224,8 @@ else()
     include_directories(cpu)
 endif()
 
-add_subdirectory(cdrom)
-add_subdirectory(char)
-add_subdirectory(chipset)
-
+# Ninja starts equally deep objects in directory order. Keep the directories with
+# the slowest files first, so that none of those hold up the end of the build.
 add_subdirectory(cpu)
 if(DYNAREC)
     add_subdirectory(codegen)
@@ -235,11 +237,15 @@ if(MINITRACE)
     target_link_libraries(86Box minitrace)
 endif()
 
-if(WIN32 OR (APPLE AND CMAKE_MACOSX_BUNDLE))
+add_subdirectory(video)
+add_subdirectory(osd)
+add_subdirectory(sound)
+
+if((WIN32 AND WINDOWS_PORTABLE_INSTALL) OR (APPLE AND CMAKE_MACOSX_BUNDLE))
     # Copy the binary to the root of the install prefix on Windows and macOS
     install(TARGETS 86Box DESTINATION ".")
 else()
-    # On Linux we want to copy the binary to the `bin` folder.
+    # Copy the binary to the `bin` folder.
     install(TARGETS 86Box)
 endif()
 
@@ -320,13 +326,13 @@ endif()
 
 
 # Install our dependencies if using vcpkg
-if(VCPKG_TOOLCHAIN)
+if(VCPKG_TOOLCHAIN AND (NOT WIN32 OR WINDOWS_PORTABLE_INSTALL))
     x_vcpkg_install_local_dependencies(TARGETS 86Box DESTINATION ".")
 endif()
 
 
 # Install other dependencies
-if(WIN32)
+if(WIN32 AND WINDOWS_PORTABLE_INSTALL)
     install(CODE "
         include(BundleUtilities)
         get_filename_component(CMAKE_INSTALL_PREFIX_ABSOLUTE \${CMAKE_INSTALL_PREFIX} ABSOLUTE)
@@ -341,11 +347,16 @@ elseif(APPLE AND NOT QT)
 endif()
 
 # Install the PDB file on Windows builds
+if(WINDOWS_PORTABLE_INSTALL)
+    set(PDB_INSTALL_DESTINATION ".")
+else()
+    set(PDB_INSTALL_DESTINATION "bin")
+endif()
 if(MSVC)
     # CMake fully supports PDB files on MSVC-compatible compilers
     install(FILES $<TARGET_PDB_FILE:86Box>
         CONFIGURATIONS Debug RelWithDebInfo
-        DESTINATION ".")
+        DESTINATION "${PDB_INSTALL_DESTINATION}")
 elseif(WIN32)
     # Other compilers/linkers (such as Clang in GCC-compatible mode) also
     # emit PDB files when targeting Windows, however, CMake only supports
@@ -353,11 +364,14 @@ elseif(WIN32)
     # the PDB file assuming it's in the same path as the EXE.
     install(FILES "$<TARGET_FILE_DIR:86Box>/$<TARGET_FILE_BASE_NAME:86Box>.pdb"
         CONFIGURATIONS Debug RelWithDebInfo
-        DESTINATION "."
+        DESTINATION "${PDB_INSTALL_DESTINATION}"
         OPTIONAL)
 endif()
 
 
+add_subdirectory(cdrom)
+add_subdirectory(char)
+add_subdirectory(chipset)
 add_subdirectory(device)
 add_subdirectory(disk)
 add_subdirectory(floppy)
@@ -368,15 +382,12 @@ add_subdirectory(network)
 add_subdirectory(printer)
 add_subdirectory(sio)
 add_subdirectory(scsi)
-add_subdirectory(sound)
 add_subdirectory(utils)
-add_subdirectory(video)
 
 if (APPLE)
     add_subdirectory(mac)
 endif()
 
-add_subdirectory(osd)
 add_subdirectory(plat)
 
 if (QT)

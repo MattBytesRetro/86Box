@@ -16,17 +16,12 @@
 
 #include <QWidget>
 
-#include <vector>
-
-#include "qt_slirpforwardingdialog.hpp"
-
 extern "C" {
 #include <86box/pcmcia.h>
 }
 
+class NetLinkOptions;
 class QComboBox;
-class QGroupBox;
-class QLabel;
 class QPushButton;
 
 class SettingsPcmcia : public QWidget {
@@ -34,6 +29,7 @@ class SettingsPcmcia : public QWidget {
 
 public:
     explicit SettingsPcmcia(QWidget *parent = nullptr);
+    ~SettingsPcmcia() override;
 
     int  changed();
     void save(int soft);
@@ -44,25 +40,15 @@ public slots:
 
 private:
     struct Socket {
-        QGroupBox   *group;
-        QComboBox   *card;
-        QPushButton *configure;
-        QLabel      *netLabel;
-        QComboBox   *netType;
-        QLabel      *hostLabel;
-        QComboBox   *host;
-        QPushButton *slirpFwd;
-        int          cfgChanged = 0;
+        QWidget        *tab;
+        QComboBox      *card;
+        QPushButton    *configure;
+        NetLinkOptions *net;
+        int             cfgChanged = 0;
     };
-
-    /* SLiRP port forwarding rules accepted from the dialog, written to
-       the configuration only when the settings are saved. */
-    bool                              fwdChanged[PCMCIA_SOCKETS] = { false, false };
-    std::vector<SlirpForwardingDialog::Rule> fwdNew[PCMCIA_SOCKETS];
 
     void updateSocket(int s);
     void updateState();
-    int  hostIndex(int s) const;
     bool cardSettingsChanged(int s) const;
 
     bool controllerOn() const;   /* a bridge chosen, and the machine has its bus */
@@ -74,6 +60,9 @@ private:
     QPushButton *controllerConfigure;
     int          controllerCfgChanged = 0;
     Socket       sock[PCMCIA_SOCKETS];
+
+    SettingsCompleter *scController;
+    SettingsCompleter *scSockets[PCMCIA_SOCKETS];
 };
 
 #endif // QT_SETTINGSPCMCIA_HPP

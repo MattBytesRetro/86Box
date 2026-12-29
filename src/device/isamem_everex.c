@@ -34,6 +34,8 @@
 #include <86box/mem.h>
 #include <86box/log.h>
 #include <86box/isamem.h>
+#include <stdbool.h>
+#include <86box/nmc93cxx.h>
 #include <86box/plat_unused.h>
 #include "cpu.h"
 
@@ -43,7 +45,7 @@
 #define EV178_TABLE    (4 * EV178_WINDOWS)
 
 #ifdef ENABLE_ISAMEM_EVEREX_LOG
-int isamem_everex_do_log = ENABLE_ISAMEM_EVEREX_LOG;
+uint8_t isamem_everex_do_log = ENABLE_ISAMEM_EVEREX_LOG;
 
 static void
 everex_log(void *priv, const char *fmt, ...)
@@ -99,10 +101,14 @@ typedef struct everex_t {
     uint16_t  index;
     uint8_t   bank;
     uint8_t   mode;
+    uint8_t   attr_idx;
+    uint8_t   attr[8];
     uint16_t  map[EV178_TABLE];
     ev_win_t  win[EV178_WINDOWS];
     uint8_t   first_ems;
     uint8_t   first_addr;
+
+    nmc93cxx_eeprom_t *eeprom;
 
     void     *log;
 } everex_t;
@@ -234,7 +240,7 @@ ev158_in(uint16_t port, void *priv)
             ret = dev->set[s].reg[port >> 14];
     }
 
-    everex_log(dev->log, "EV-158A: in  %04X = %02X\n", port, ret);
+    everex_log(dev->log, "[%04X:%08X] EV-158A: read(%04X) = %02X\n", CS, cpu_state.pc, port, ret);
 
     return ret;
 }
@@ -245,7 +251,7 @@ ev158_out(uint16_t port, uint8_t val, void *priv)
     everex_t *dev = (everex_t *) priv;
     int       p   = port >> 14;
 
-    everex_log(dev->log, "EV-158A: out %04X, %02X\n", port, val);
+    everex_log(dev->log, "[%04X:%08X] EV-158A: write(%04X, %02X)\n", CS, cpu_state.pc, port, val);
 
     for (int s = 0; s < dev->nsets; s++) {
         ev158_set_t *set = &dev->set[s];
@@ -313,11 +319,12 @@ ev178_in(uint16_t port, void *priv)
             break;
         case 6: ret = dev->bank; break;
         case 7: ret = dev->mode; break;
-        case 13: ret = dev->first_ems; break;
+        case 8: ret = dev->attr[dev->attr_idx]; break;
+        case 13: ret = (dev->first_ems & 0xfe) | (nmc93cxx_eeprom_read(dev->eeprom) ? 1 : 0); break;
         case 14: ret = dev->first_addr; break;
     }
 
-    everex_log(dev->log, "EV-178: in  %04X = %02X\n", port, ret);
+    everex_log(dev->log, "[%04X:%08X] EV-178: read(%04X) = %02X\n", CS, cpu_state.pc, port, ret);
 
     return ret;
 }
@@ -328,7 +335,7 @@ ev178_out(uint16_t port, uint8_t val, void *priv)
     everex_t *dev = (everex_t *) priv;
     int       reg = port - dev->base;
 
-    everex_log(dev->log, "EV-178: out %04X, %02X\n", port, val);
+    everex_log(dev->log, "[%04X:%08X] EV-178: write(%04X, %02X)\n", CS, cpu_state.pc, port, val);
 
     switch (reg) {
         case 0: dev->index = (dev->index & 0xf00) | val; break;
@@ -364,6 +371,12 @@ ev178_out(uint16_t port, uint8_t val, void *priv)
             } else
                 dev->mode = val & 0x0f;
             break;
+        /* Eight 2-bit registers: +8 selects, +9 writes, +8 reads (the test in the setup utility). */
+        case 8: dev->attr_idx = val & 7; break;
+        case 9: dev->attr[dev->attr_idx] = val & 3; break;
+        case 15: /* configuration EEPROM: bit 0 clock, 1 select, 2 data in */
+            nmc93cxx_eeprom_write(dev->eeprom, !!(val & 0x02), !!(val & 0x01), !!(val & 0x04));
+            break;
         default: break;
     }
 }
@@ -391,11 +404,9 @@ everex_init(const device_t *info)
     dev->pages    = dev->ram_size / EV_PG;
 
     /* Conventional fill from the configured start up to 640 KB, then
-       extended memory; both come from the start of board RAM. The EMS
-       page numbering covers all board RAM, so the driver's start page
-       (or the EV-178 switches) keeps EMS clear of them. */
-    conv_kb = (uint32_t) device_get_config_int("conv_start");
-    conv_kb = (conv_kb && (conv_kb < 640)) ? (640 - conv_kb) : 0;
+       extended memory; both come from the start of board RAM. */
+    int conv_start = device_get_config_int("conv_start");
+    conv_kb = (conv_start >= 0 && (conv_start < 640)) ? (640 - (uint32_t) conv_start) : 0;
     ext_kb  = is286 ? (uint32_t) device_get_config_int("ext_size") : 0;
     if (((conv_kb + ext_kb) << 10) > dev->ram_size)
         ext_kb = (dev->ram_size >> 10) > conv_kb ? (dev->ram_size >> 10) - conv_kb : 0;
@@ -430,18 +441,19 @@ everex_init(const device_t *info)
     if (dev->type == EV_158A) {
         uint16_t base  = (uint16_t) device_get_config_hex16("base");
         int      first = 0;
-        uint32_t ems_kb = (dev->ram_size - used) >> 10;
+        uint32_t ems_pages;
 
         for (int i = 0; i < 7; i++)
             if (ev_ports[i] == base)
                 first = i;
 
-        /* Whole 2 MB blocks assigned to linear memory precede EMS port 1.
-           The driver skips any remainder using its port,page argument. */
-        dev->ems_page_offset = (used / (2048u << 10)) * 128;
-        dev->nsets = ems_kb ? (int) (((dev->ram_size - dev->ems_page_offset * EV_PG) +
-                                      (2048u << 10) - 1) / (2048u << 10)) : 0;
-        if (ems_kb > 8192)
+        /* EMS page zero follows the memory used for linear mappings. */
+        dev->ems_page_offset = (used + EV_PG - 1) / EV_PG;
+        if (dev->ems_page_offset > dev->pages)
+            dev->ems_page_offset = dev->pages;
+        ems_pages = dev->pages - dev->ems_page_offset;
+        dev->nsets = (int) ((ems_pages + 127) / 128);
+        if (ems_pages > EV158_SETS * 128)
             log_warning(dev->log, "EV-158A: at most 8192 KB can be assigned to EMS\n");
         if (dev->nsets > EV158_SETS)
             dev->nsets = EV158_SETS;
@@ -477,7 +489,8 @@ everex_init(const device_t *info)
             log_warning(dev->log, "EV-178: EMM expects extended memory at 1024 KB when base memory is filled\n");
 
         /* AD and AE report counts and addresses in 128 KB units, shifted
-           left by one. The setup utility's EEPROM protocol is not emulated. */
+           left by one. Bit 0 of AD is the data output of the configuration
+           EEPROM, which only stores what the setup utility writes. */
         dev->first_ems  = (uint8_t) (((conv_kb + ext_kb) / 128) << 1);
         dev->first_addr = (uint8_t) ((first_addr / 128) << 1);
 
@@ -506,6 +519,34 @@ everex_init(const device_t *info)
             mem_mapping_disable(&win->mapping);
         }
         io_sethandler(dev->base, 16, ev178_in, NULL, NULL, ev178_out, NULL, NULL, dev);
+
+        {
+            nmc93cxx_eeprom_params_t params;
+            char                     filename[1024] = { 0 };
+
+            snprintf(filename, sizeof(filename), "nmc93cxx_eeprom_%s_%d.nvr",
+                     info->internal_name, device_get_instance());
+            params.type            = NMC_93C46_x16_64;
+            params.default_content = NULL;
+            params.filename        = filename;
+            dev->eeprom = device_add_inst_params(&nmc93cxx_device, device_get_instance(), &params);
+
+            /* The setup utility reads its defaults from the EEPROM. Word 1 mirrors AD/AE
+               (bit 8 marks it as programmed), word 2 is the product number (2, 4, 6 or
+               8 MB), and word 3F carries the EV-178 signature. Settings win over the
+               stored ones, as the emulation takes its layout from them. */
+            uint16_t *words = (uint16_t *) nmc93cxx_eeprom_data(dev->eeprom);
+            uint32_t  product = (dev->ram_size >> 20) / 2;
+
+            memset(words, 0x00, 64 * sizeof(uint16_t));
+            words[1]    = (uint16_t) ((dev->first_addr << 8) | dev->first_ems | 0x0100);
+            words[2]    = (uint16_t) (product ? product - 1 : 0);
+            words[0x3f] = 0x0178;
+
+            /* The utility assembles each word from the serial stream low byte first. */
+            for (int i = 0; i < 64; i++)
+                words[i] = (uint16_t) ((words[i] << 8) | (words[i] >> 8));
+        }
     }
 
     everex_log(dev->log, "%s: %u KB, conventional %u KB, extended %u KB, %u pages\n",
@@ -528,28 +569,6 @@ everex_close(void *priv)
 }
 
 // clang-format off
-#define EV_CFG_BASE                                              \
-    {                                                            \
-        .name           = "base",                                \
-        .description    = "Address",                             \
-        .type           = CONFIG_HEX16,                          \
-        .default_string = NULL,                                  \
-        .default_int    = 0x0258,                                \
-        .file_filter    = NULL,                                  \
-        .spinner        = { 0 },                                 \
-        .selection      = {                                      \
-            { .description = "208H", .value = 0x0208 },          \
-            { .description = "218H", .value = 0x0218 },          \
-            { .description = "258H", .value = 0x0258 },          \
-            { .description = "268H", .value = 0x0268 },          \
-            { .description = "2A8H", .value = 0x02A8 },          \
-            { .description = "2B8H", .value = 0x02B8 },          \
-            { .description = "2E8H", .value = 0x02E8 },          \
-            { .description = ""                      }           \
-        },                                                       \
-        .bios           = { { 0 } }                              \
-    }
-
 #define EV_CFG_SIZE(def, maxkb)                                  \
     {                                                            \
         .name           = "size",                                \
@@ -566,13 +585,21 @@ everex_close(void *priv)
 #define EV_CFG_COMMON                                            \
     {                                                            \
         .name           = "conv_start",                          \
-        .description    = "Fill base memory from (KB, 0 = no fill)", \
-        .type           = CONFIG_SPINNER,                        \
+        .description    = "Fill base memory from (KB)",          \
+        .type           = CONFIG_SELECTION,                      \
         .default_string = NULL,                                  \
-        .default_int    = 0,                                     \
+        .default_int    = -1,                                    \
         .file_filter    = NULL,                                  \
-        .spinner        = { .min = 0, .max = 512, .step = 128 }, \
-        .selection      = { { 0 } },                             \
+        .spinner        = { 0 },                                 \
+        .selection      = {                                      \
+            { .description = "0 KB",       .value = 0 },         \
+            { .description = "128 KB",     .value = 128 },       \
+            { .description = "256 KB",     .value = 256 },       \
+            { .description = "384 KB",     .value = 384 },       \
+            { .description = "512 KB",     .value = 512 },       \
+            { .description = "Disabled",   .value = -1 },        \
+            { .description = "" }                                \
+        },                                                       \
         .bios           = { { 0 } }                              \
     },                                                           \
     {                                                            \
@@ -615,7 +642,26 @@ everex_close(void *priv)
 
 static const device_config_t ev158a_config[] = {
     EV_CFG_SIZE(2048, 10240),
-    EV_CFG_BASE,
+    {
+        .name           = "base",
+        .description    = "Address",
+        .type           = CONFIG_HEX16,
+        .default_string = NULL,
+        .default_int    = 0x0258,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "208H", .value = 0x0208 },
+            { .description = "218H", .value = 0x0218 },
+            { .description = "258H", .value = 0x0258 },
+            { .description = "268H", .value = 0x0268 },
+            { .description = "2A8H", .value = 0x02A8 },
+            { .description = "2B8H", .value = 0x02B8 },
+            { .description = "2E8H", .value = 0x02E8 },
+            { .description = ""                      }
+        },
+        .bios           = { { 0 } }
+    },
     EV_CFG_COMMON,
     { .name = "", .description = "", .type = CONFIG_END }
 };
@@ -639,7 +685,7 @@ static const device_config_t ev178_config[] = {
             { .description = "3DA0H", .value = 0x3da0 },
             { .description = "3EA0H", .value = 0x3ea0 },
             { .description = "3FA0H", .value = 0x3fa0 },
-            { .description = "" }
+            { .description = ""                       }
         }
     },
     EV_CFG_COMMON,

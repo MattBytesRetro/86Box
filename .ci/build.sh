@@ -183,6 +183,19 @@ mac_signidentity() {
 	echo [!] $err, falling back to ad-hoc signing >&2
 	echo "-s -"
 }
+mac_sign() {
+	# Every binary in the bundle is timestamped by a separate request to Apple's server,
+	# and losing any of them fails the whole signing process, so retry if that happens.
+	local sign_identity=$(mac_signidentity)
+	local retry
+	for retry in 0 5 10 20 40
+	do
+		[ $retry -ne 0 ] && echo [!] App bundle signing failed, retrying in $retry seconds
+		sleep $retry
+		arch -"$(uname -m)" codesign --force --deep $sign_identity -o runtime --entitlements src/mac/entitlements.plist --timestamp "$1" && return 0
+	done
+	return 1
+}
 mac_notarize() {
 	is_mac || return 0
 	if keychain_name=$(mac_keychain)
@@ -599,7 +612,7 @@ then
 		mv "archive_tmp_universal/$merge_src.app" "$app_bundle_name"
 
 		# Sign final app bundle.
-		if ! arch -"$(uname -m)" codesign --force --deep $(mac_signidentity) -o runtime --entitlements src/mac/entitlements.plist --timestamp "$app_bundle_name" ||
+		if ! mac_sign "$app_bundle_name" ||
 		   ! codesign --verify --deep --strict --verbose=2 "$app_bundle_name"
 		then
 			echo [!] App bundle signing or verification failed
@@ -650,13 +663,27 @@ then
 	macports="/opt/local"
 	[ -e "/opt/$arch/bin/port" ] && macports="/opt/$arch"
 	[ "$arch" = "x86_64" -a -e "/opt/intel/bin/port" ] && macports="/opt/intel"
-	export PATH="$macports/bin:$macports/sbin:$macports/libexec/qt5/bin:$PATH"
+	export PATH="$macports/bin:$macports/sbin:$macports/libexec/qt6/bin:$PATH"
 
-	# Stay on Qt 5.
-	cmake_flags_extra="$cmake_flags_extra -D USE_QT6=OFF"
+	# Target the same macOS version as MacPorts if one is configured, as the C++ standard
+	# library features used by Qt 6's headers depend on the version Qt was built for.
+	macos_target=$(sed -nE 's/^macosx_deployment_target[[:space:]]+([0-9.]+).*/\1/p' "$macports/etc/macports/macports.conf")
+	[ -n "$macos_target" ] && cmake_flags_extra="$cmake_flags_extra -D CMAKE_OSX_DEPLOYMENT_TARGET=$macos_target"
 
 	# Enable MoltenVK.
 	cmake_flags_extra="$cmake_flags_extra -D MOLTENVK=ON -D \"MOLTENVK_INCLUDE_DIR=$macports\""
+
+	# Bundle the last MoltenVK release to support macOS 10.15 (x86_64) and 11 (arm64), as
+	# 1.4.1 requires macOS 11 and 1.4.2 requires macOS 12. MacPorts only has the latest
+	# version, which is also an official binary and thus ignores our deployment target.
+	prefix="$cache_dir/moltenvk-1.4.0/MoltenVK"
+	if [ ! -d "$prefix" ]
+	then
+		rm -rf "$cache_dir/moltenvk-"* # remove old versions
+		mkdir -p "$(dirname "$prefix")"
+		download_source https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.0/MoltenVK-macos.tar "$prefix" || exit 99
+	fi
+	cmake_flags_extra="$cmake_flags_extra -D \"MOLTENVK_LIB=$prefix/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib\""
 
 	# Enable libserialport.
 	cmake_flags_extra="$cmake_flags_extra -D \"LIBSERIALPORT_ROOT=$macports\""
@@ -668,10 +695,21 @@ then
 		echo [-] Installing dependencies through MacPorts
 		sudo "$macports/bin/port" selfupdate
 
-		# Patch Qt to enable Vulkan support.
-		qt5_portfile="$macports/var/macports/sources/rsync.macports.org/macports/release/tarballs/ports/aqua/qt5/Portfile"
-		sudo sed -i -e 's/-no-feature-vulkan/-feature-vulkan/g' "$qt5_portfile"
-		sudo sed -i -e 's/configure.env-append MAKE=/configure.env-append VULKAN_SDK=${prefix} MAKE=/g' "$qt5_portfile"
+		# Patch Qt to enable Vulkan support. Qt 6.4 is used as it's the last version
+		# to support macOS 10.14; 6.5 and newer require macOS 11 or later. MacPorts
+		# can only have one version of Qt 6 installed at a time.
+		qt6_portfile="$macports/var/macports/sources/rsync.macports.org/macports/release/tarballs/ports/aqua/qt64/Portfile"
+		sudo sed -i -e 's/-no-feature-vulkan/-feature-vulkan/g' "$qt6_portfile"
+
+		# Patch Qt to remove the Clang dependency, which is only used by tools we don't
+		# need, as LLVM 17 takes long to build and fails to do so with newer SDKs. This
+		# must not be done when using binary archives, as those do depend on Clang.
+		if grep -qE '^buildfromsource[[:space:]]+always' "$macports/etc/macports/macports.conf"
+		then
+			sudo sed -i -e 's/port:clang-${llvm_version} //g' "$qt6_portfile"
+			sudo sed -i -e 's/configure.env-append  *LLVM_INSTALL_DIR=.*/configure.args-append -no-feature-clang -no-feature-clangcpp/g' "$qt6_portfile"
+			sudo sed -i -e 's/{lupdate qdoc}/{}/g' "$qt6_portfile"
+		fi
 
 		# Patch wget to remove libproxy support, as it depends on shared-mime-info which
 		# fails to build for older targets, which we have to do despite wget only being
@@ -969,9 +1007,11 @@ then
 	fi
 fi
 
-# Build mdsx library.
+# Build mdsx from the official repository, including on forks.
+mdsx_repo="https://github.com/86Box/mdsx.git"
 prefix="$cache_dir/mdsx"
-if [ -e "$prefix/src/Makefile" ]
+if [ -e "$prefix/src/Makefile" ] &&
+   [ "$(git -C "$prefix" config --local --get remote.origin.url 2>/dev/null)" = "$mdsx_repo" ]
 then
 	if ! check_buildtag mdsx
 	then
@@ -989,7 +1029,7 @@ else
 	for retry in 0 5 10 20 40
 	do
 		sleep $retry
-		git clone --depth 1 "$(dirname "$git_repo")/mdsx.git" "$prefix" && break
+		git clone --depth 1 "$mdsx_repo" "$prefix" && break
 	done
 fi
 [ "$cmake_build_type" = "Debug" ] && debug_args=DEBUG=y || debug_args=
@@ -1092,7 +1132,7 @@ then
 		done
 
 		# Sign app bundle, unless we're in an universal build.
-		[ $skip_archive -eq 0 ] && codesign --force --deep $(mac_signidentity) -o runtime --entitlements src/mac/entitlements.plist --timestamp "archive_tmp/"*".app"
+		[ $skip_archive -eq 0 ] && mac_sign "archive_tmp/"*".app"
 	elif [ "$BUILD_TAG" = "precondition" ]
 	then
 		# Continue with no app bundle on a dry build.

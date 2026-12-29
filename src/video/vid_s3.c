@@ -199,6 +199,20 @@ enum {
     S3_TRIO64V2  = 0x50
 };
 
+/* Chips with the CR33/CR35 write-protection locks (CR33 bits 1 and 6,
+   CR35 bits 5-4). The 86C928 (pp. 7-3 and 7-5, and the backward
+   compatibility setup in section 3.4.2), Vision864/964 and Trio32/64/V+
+   books document them. The Vision868/968 and Trio64V2 books describe only
+   how those chips differ from the Vision864/964 and the Trio64V+ ("Most
+   Vision868 registers operate exactly as their Vision864 counterparts",
+   Vision868/968 section 2.1; Trio64V2 section 1.5), and none of them lists
+   CR33 or CR35 as changed, so those chips have the locks too. The
+   Vision868/968 drop only the CGA and MDA/HGC register sets (sections 12
+   and 13 of the Vision864/964 books). The 86C911/924/801/805 are left
+   out: there is no primary source for them here. */
+#define S3_HAS_CR33_CR35_LOCKS(s3) \
+    (((s3)->chip == S3_86C928) || ((s3)->chip == S3_86C928PCI) || ((s3)->chip >= S3_VISION964))
+
 static video_timings_t timing_s3_86c911        = { .type = VIDEO_ISA, .write_b = 4, .write_w = 4, .write_l = 5, .read_b = 20, .read_w = 20, .read_l = 35 };
 static video_timings_t timing_s3_86c801        = { .type = VIDEO_ISA, .write_b = 4, .write_w = 4, .write_l = 5, .read_b = 20, .read_w = 20, .read_l = 35 };
 static video_timings_t timing_s3_86c805        = { .type = VIDEO_BUS, .write_b = 4, .write_w = 4, .write_l = 5, .read_b = 20, .read_w = 20, .read_l = 35 };
@@ -422,22 +436,15 @@ typedef struct s3_t {
         uint32_t   src_dst_step;
         uint32_t   crop;
         uint32_t   src_base, dest_base;
-        uint32_t   src, dest;
-        int32_t    dda_init_accumulator;
-        int32_t    k1, k2;
         int        dm_index;
         int        src_step, dst_step;
-        int        sx, sx_backup;
-        double     cx, dx;
-        int        sx_scale_int;
-        double     sx_scale;
-        double     sx_scale_dec;
-        double     sx_scale_inc;
-        double     sx_scale_backup;
         int        dither, host_data, scale_down;
-        int        input;
-        int        len, start;
         int        odf, idf, yuv;
+        uint32_t   mask[(0x1000 + 0x40) / 32];
+        int        mask_count, mask_need, line_pending;
+        uint8_t    host[0x800 * 4 + 8];
+        int        host_count, host_need, host_skip;
+        int32_t    idx[0x1000 * 2 + 2];
         ATOMIC_INT busy;
     } videoengine;
 
@@ -584,9 +591,45 @@ static uint16_t s3_accel_in_w(uint16_t port, void *priv);
 static uint32_t s3_accel_in_l(uint16_t port, void *priv);
 static uint8_t  s3_pci_read(int func, int addr, int len, void *priv);
 static void     s3_pci_write(int func, int addr, int len, uint8_t val, void *priv);
-static void     s3_visionx68_video_engine_op(uint32_t cpu_dat, s3_t *s3);
+static void     s3_visionx68_video_engine_begin(s3_t *s3);
+static void     s3_visionx68_video_engine_data(s3_t *s3, uint32_t val);
 static void     s3_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_dat, void *priv);
 static void     s3_short_stroke_start(s3_t *s3, uint8_t ssv);
+
+/* Video Engine pixel formats (8088h bits 22-20 input, 18-16 output): bytes per pixel and, for RGB, each component's
+   shift and width (000 RGB 3-3-2, 011 x-8-8-8, 110 5-5-5, 111 5-6-5; 100 YCbCr/YUV 4:2:2 and 101 raw are 16-bit;
+   001 and 010 are reserved). */
+static const uint8_t s3_ve_bytes[8]    = { 1, 1, 1, 4, 2, 2, 2, 2 };
+static const uint8_t s3_ve_shift[8][3] = {
+    { 5,  2, 0 },
+    { 5,  2, 0 },
+    { 5,  2, 0 },
+    { 16, 8, 0 },
+    { 0,  0, 0 },
+    { 0,  0, 0 },
+    { 10, 5, 0 },
+    { 11, 5, 0 }
+};
+static const uint8_t s3_ve_width[8][3] = {
+    { 3, 3, 2 },
+    { 3, 3, 2 },
+    { 3, 3, 2 },
+    { 8, 8, 8 },
+    { 8, 8, 8 },
+    { 8, 8, 8 },
+    { 5, 5, 5 },
+    { 5, 6, 5 }
+};
+static const uint8_t s3_ve_bayer[8][8] = {
+    { 0,  32, 8,  40, 2,  34, 10, 42 },
+    { 48, 16, 56, 24, 50, 18, 58, 26 },
+    { 12, 44, 4,  36, 14, 46, 6,  38 },
+    { 60, 28, 52, 20, 62, 30, 54, 22 },
+    { 3,  35, 11, 43, 1,  33, 9,  41 },
+    { 51, 19, 59, 27, 49, 17, 57, 25 },
+    { 15, 47, 7,  39, 13, 45, 5,  37 },
+    { 63, 31, 55, 23, 61, 29, 53, 21 }
+};
 
 /* This is needed in order to shorten the obnoxiously long type name. */
 #define eep_params_t nmc93cxx_eeprom_params_t
@@ -1095,6 +1138,48 @@ s3_cpu_dest(s3_t *s3)
         return 0;
 
     return 1;
+}
+
+/* The V7 Mirage 801 and 805 keep the monitor settings in an EEPROM of 64 words, on the General
+   Output Port (CR5C bit 7 clock, bit 6 select, bit 4 data in) and a 3C8h read (bit 0 data out,
+   see s3_in()): how their BIOSes read word 0 at POST, for CR52 and CR41 bit 0. The BIOS sends the
+   93C46's 9-bit read command; the part's name is inferred from that. */
+static int
+s3_mirage_eeprom(const s3_t *s3)
+{
+    return (s3->card_type == S3_SPEA_MIRAGE_86C801) || (s3->card_type == S3_SPEA_MIRAGE_86C805);
+}
+
+/* An image read across the plane (CMD bit 1 with the CPU reading): a bit a pixel, at 8 bits a pixel or less. */
+static int
+s3_read_across(s3_t *s3)
+{
+    return (s3->accel.cmd & 0x02) && (s3->bpp == 0) && s3_cpu_dest(s3);
+}
+
+/* Its next byte (8-bit bus size) or word (16-bit): 1 for a pixel with all the planes RD_MASK
+   enables set, the first pixel in the top bit, the word's bytes exchanged with CMD bit 12.
+   A line's end takes the rest of the byte or word. */
+static uint16_t
+s3_read_across_next(s3_t *s3)
+{
+    const int      n    = (s3->accel.cmd & 0x200) ? 16 : 8;
+    const int      dir  = (s3->accel.cmd & 0x20) ? 1 : -1;
+    const uint32_t mask = s3->accel.rd_mask & (s3_accel_packed4(s3) ? 0x0f : 0xff);
+    uint16_t       ret  = 0;
+
+    for (int i = 0; i < n; i++) {
+        const uint32_t x = (s3->accel.cx + (i * dir)) & 0xfff;
+
+        ret = (ret << 1) | ((s3_accel_read_pixel(s3, s3->accel.dest + x) & mask) == mask);
+    }
+    if (n == 8)
+        ret |= ret << 8;
+    else if (s3->accel.cmd & 0x1000)
+        ret = (ret >> 8) | (ret << 8);
+
+    s3->accel_start(n, 1, 0xffffffff, 0, s3);
+    return ret;
 }
 
 static int
@@ -2656,7 +2741,8 @@ static void
 s3_accel_write_fifo_l(s3_t *s3, uint32_t addr, uint32_t val)
 {
     if ((addr & 0x1fffc) >= 0x10000 && (addr & 0x1fffc) < 0x18000) {
-        s3_visionx68_video_engine_op(val, s3);
+        if ((s3->chip == S3_VISION868) || (s3->chip == S3_VISION968))
+            s3_visionx68_video_engine_data(s3, val);
     } else if ((addr & 0x1fffc) < 0x8000) {
         s3_accel_out_pixtrans_l(s3, val);
     } else if ((addr & 0x1fffc) >= 0x18000) {
@@ -2666,19 +2752,16 @@ s3_accel_write_fifo_l(s3_t *s3, uint32_t addr, uint32_t val)
                 break;
 
             case 0x18088:
-                s3->videoengine.cntl                 = val;
-                s3->videoengine.dda_init_accumulator = (int32_t) (val & 0xfff);
-                s3->videoengine.odf                  = (int32_t) ((val >> 16) & 7);
-                s3->videoengine.yuv                  = !!(val & (1 << 19));
-                s3->videoengine.idf                  = (int32_t) ((val >> 20) & 7);
-                s3->videoengine.dither               = !!(val & (1 << 29));
-                s3->videoengine.dm_index             = (int32_t) ((val >> 23) & 7);
+                s3->videoengine.cntl       = val;
+                s3->videoengine.odf        = (int32_t) ((val >> 16) & 7);
+                s3->videoengine.yuv        = !!(val & (1 << 19));
+                s3->videoengine.idf        = (int32_t) ((val >> 20) & 7);
+                s3->videoengine.dither     = !!(val & (1 << 29));
+                s3->videoengine.dm_index   = (int32_t) ((val >> 23) & 7);
                 break;
 
             case 0x1808c:
                 s3->videoengine.stretch_filt_const = val;
-                s3->videoengine.k2                 = (int32_t) (val & 0x7ff);
-                s3->videoengine.k1                 = (int32_t) ((val >> 16) & 0x7ff);
                 s3->videoengine.host_data          = !!(val & (1 << 30));
                 s3->videoengine.scale_down         = !!(val & (1 << 31));
                 break;
@@ -2690,10 +2773,7 @@ s3_accel_write_fifo_l(s3_t *s3, uint32_t addr, uint32_t val)
                 break;
 
             case 0x18094:
-                s3->videoengine.crop  = val;
-                s3->videoengine.len   = (int32_t) (val & 0xfff);
-                s3->videoengine.start = (int32_t) ((val >> 16) & 0xfff);
-                s3->videoengine.input = 1;
+                s3->videoengine.crop = val;
                 break;
 
             case 0x18098:
@@ -2702,6 +2782,8 @@ s3_accel_write_fifo_l(s3_t *s3, uint32_t addr, uint32_t val)
 
             case 0x1809c:
                 s3->videoengine.dest_base = val & 0xffffff;
+                if ((s3->chip == S3_VISION868) || (s3->chip == S3_VISION968))
+                    s3_visionx68_video_engine_begin(s3);
                 break;
 
             default:
@@ -2764,6 +2846,11 @@ s3_serialport_ddc_read(s3_t *s3, uint8_t reg)
 static uint32_t
 s3_hwcursor_convert_addr(s3_t *s3, svga_t *svga)
 {
+    /* CR45 bit 4 came with the 80x and the 928: Diamond's 1280x1024 driver for the 924 sets it
+       and has its pattern in one piece. */
+    if (s3->chip <= S3_86C924)
+        return svga->hwcursor_latch.addr;
+
     if ((svga->bpp >= 8) && (((svga->gdcreg[5] & 0x60) == 0x20) || (svga->crtc[0x3a] & 0x10) || s3_accel_packed4(s3)) && (svga->crtc[0x45] & 0x10)) {
         if (svga->crtc[0x3a] & 0x10)
             return ((svga->hwcursor_latch.addr & 0xfffff1ff) | ((svga->hwcursor_latch.addr & 0x200) << 2)) | 0x600;
@@ -3777,9 +3864,11 @@ s3_ma_ext(const s3_t *s3)
    computed here, in one place. On the chips with CR6A (Vision864/868/964/968 and
    the Trio family, everything >= S3_VISION964 in the enum) a non-zero CR6A field
    holds CPU base address bits and takes priority over the CR35 bits 3-0 / CR51
-   bits 3-2 fields: bits 6-0 (0x7F) on Vision964/968, bits 5-0 (0x3F) on
-   Vision864/868 and the Trios. CR31 bit 0 = 0 disables the bank registers on
-   these chips, in enhanced mode (CR31 bit 3) as well as in normal VGA mode. */
+   bits 3-2 fields: bits 6-0 (0x7F) on Visionx64/x68, bits 5-0 (0x3F) on
+   the Trios. CR31 bit 0 = 0 disables the bank registers on thse chips
+   in enhanced mode (CR31 bit 3) as well as in normal VGA mode. */
+/* The S3 Vision864 databook shows only bits 5-0 used for the CPU base address but
+   several drivers do make use of bit 6 when checking video memory on 864/868 */
 static void
 s3_update_bank(s3_t *s3)
 {
@@ -3794,11 +3883,9 @@ s3_update_bank(s3_t *s3)
                 bank = (svga->crtc[0x35] & 0x0f) | ((svga->crtc[0x51] & 0x0c) << 2);
         }
     } else if (s3->chip >= S3_VISION964) {
-        const uint8_t cr6a_mask = ((s3->chip == S3_VISION864) || (s3->chip == S3_VISION868)) ? 0x3f : 0x7f;
-
         if (svga->crtc[0x31] & 0x01) {
-            if (svga->crtc[0x6a] & cr6a_mask)
-                bank = svga->crtc[0x6a] & cr6a_mask;
+            if (svga->crtc[0x6a] & 0x7f)
+                bank = svga->crtc[0x6a] & 0x7f;
             else
                 bank = (svga->crtc[0x35] & 0x0f) | ((svga->crtc[0x51] & 0x0c) << 2);
         }
@@ -3918,6 +4005,40 @@ s3_update_decoding(s3_t *s3)
     s3_updatemapping(s3);
 }
 
+/* Colour mode 12 of the Trio32 and Trio64V+: packed 24 bits a pixel over 3 DCLKs, with SRB bits 7-3 = 01111 and CR67
+   bits 7-4 = 0. ELSA's Winner 1000Trio/V BIOS uses it for 112h. */
+static int
+s3_trio_mode12(const s3_t *s3)
+{
+    return ((s3->chip == S3_TRIO32) || (s3->chip == S3_TRIO64V)) && ((s3->svga.seqregs[0x0b] & 0xf8) == 0x78) &&
+           !(s3->svga.crtc[0x67] & 0xf0);
+}
+
+/* The Trios' colour mode: CR67 bits 7-4, and SRB for mode 12. */
+static void
+s3_trio_bpp(s3_t *s3)
+{
+    svga_t *svga = &s3->svga;
+
+    switch (svga->crtc[0x67] >> 4) {
+        case 3:
+            svga->bpp = 15;
+            break;
+        case 5:
+            svga->bpp = 16;
+            break;
+        case 7:
+            svga->bpp = 24;
+            break;
+        case 13:
+            svga->bpp = 32;
+            break;
+        default:
+            svga->bpp = s3_trio_mode12(s3) ? 24 : 8;
+            break;
+    }
+}
+
 static void
 s3_out(uint16_t addr, uint8_t val, void *priv)
 {
@@ -3933,6 +4054,23 @@ s3_out(uint16_t addr, uint8_t val, void *priv)
     s3_log("%04X:%08X: %03X: s3_out: val=%02x.\n", CS, cpu_state.pc, addr, val);
 
     switch (addr) {
+        case 0x3C0:
+        case 0x3C1:
+            /* CR33 bit 6 (LOCK PLTW) locks the palette registers AR00-AR0F.
+               Only the data write is locked; the index write (attrff = 0,
+               including the AR index bit 5 palette address source) always
+               goes through. A locked data write must still toggle attrff so
+               the flip-flop stays in step with the port. The books disagree
+               on AR11 (overscan): the bit is named "Lock Palette/Border
+               Color Registers", but the register summary tables limit it to
+               AR0-ARF (Trio64V+ Table A-2, Vision864/964 Table A-4). Only
+               AR00-AR0F are locked here; AR10-AR14 always go through. */
+            if (S3_HAS_CR33_CR35_LOCKS(s3) && (svga->crtc[0x33] & 0x40) && svga->attrff && (svga->attraddr < 0x10)) {
+                svga->attrff ^= 1;
+                return;
+            }
+            break;
+
         case 0x3c2:
                 if (svga->getclock == icd2061_getclock) {
                     if (((val >> 2) & 0x03) != 0x03)
@@ -3999,6 +4137,11 @@ s3_out(uint16_t addr, uint8_t val, void *priv)
                 if (svga->seqaddr == 8) {
                     svga->seqregs[8] = val & 0x0f;
                     return;
+                } else if ((svga->seqaddr == 0x0b) && (s3->chip >= S3_TRIO32)) {
+                    svga->seqregs[0x0b] = val;
+                    s3_trio_bpp(s3);
+                    svga_recalctimings(svga);
+                    return;
                 } else if ((svga->seqaddr == 0xd) && (svga->seqregs[8] == 0x06)) {
                     svga->seqregs[0xd] = val;
                     svga->dpms                   = ((s3->chip >= S3_VISION964) && (svga->seqregs[0x0d] & 0x50)) || (svga->crtc[0x56] & ((s3->chip >= S3_TRIO32) ? 0x06 : 0x20));
@@ -4014,7 +4157,9 @@ s3_out(uint16_t addr, uint8_t val, void *priv)
         case 0x3C9:
         case 0x3CA: /*0x3c6 alias*/
         case 0x3CB: /*0x3c7 alias*/
-            /* CR33 bit 4 (LOCK DACW) disables writes to the RAMDAC (3C6h-3C9h). */
+            /* CR33 bit 4 (LOCK DACW) disables writes to the RAMDAC (3C6h-3C9h).
+               It applies to every chip, as it did before the other CR33/CR35
+               locks were added. */
             if ((svga->crtc[0x33] & 0x10) && (addr <= 0x3c9))
                 return;
 
@@ -4066,14 +4211,36 @@ s3_out(uint16_t addr, uint8_t val, void *priv)
             }
             return;
 
+        case 0x3CF:
+            /* GR06 maps the VGA window; svga_out() re-enables svga->mapping
+               even when CR53 bit 4 (MMIO at A0000h) or the linear framebuffer
+               has taken the window away. Re-run the S3 mapping after the
+               write so the window stays with whichever mapping owns it. */
+            if ((svga->gdcaddr & 0x0f) == 6) {
+                old = svga->gdcreg[6];
+                svga_out(addr, val, svga);
+                if ((old ^ val) & 0x0c)
+                    s3_updatemapping(s3);
+                return;
+            }
+            break;
+
         case 0x3D4:
             svga->crtcreg = (s3->chip >= S3_TRIO64V) ? val : (val & 0x7f);
             return;
         case 0x3D5:
             if ((svga->crtcreg < 7) && (svga->crtc[0x11] & 0x80))
                 return;
-            if ((svga->crtcreg == 7) && (svga->crtc[0x11] & 0x80))
-                val = (svga->crtc[7] & ~0x10) | (val & 0x10);
+            if ((svga->crtcreg == 7) && (svga->crtc[0x11] & 0x80)) {
+                /* CR11 bit 7 protects CR7; bit 4 (line compare bit 8) stays
+                   writable. CR33 bit 1 (DIS VDE) also releases bits 1 and 6
+                   on the chips that have it. */
+                uint8_t cr7_writable = 0x10;
+
+                if (S3_HAS_CR33_CR35_LOCKS(s3) && (svga->crtc[0x33] & 0x02))
+                    cr7_writable |= 0x42;
+                val = (svga->crtc[7] & ~cr7_writable) | (val & cr7_writable);
+            }
             if ((svga->crtcreg >= 0x20) && (svga->crtcreg < 0x40) && (svga->crtcreg != 0x36) && (svga->crtcreg != 0x38) && (svga->crtcreg != 0x39) && ((svga->crtc[0x38] & 0xcc) != 0x48))
                 return;
             if ((svga->crtcreg >= 0x40) && ((svga->crtc[0x39] & 0xe0) != 0xa0))
@@ -4082,6 +4249,44 @@ s3_out(uint16_t addr, uint8_t val, void *priv)
                 return;
             if ((s3->chip <= S3_86C924) && (svga->crtcreg >= 0x50))
                 return;
+
+            /* CR35 bit 5 (LOCK HTMG) and bit 4 (LOCK VTMG) lock the timing
+               registers. Merge the locked bits from the old value before the
+               store so a fully locked write leaves old == val and the
+               recalc below is skipped. CR35 bits 3-0 (the bank nibble) are
+               never locked. */
+            if (S3_HAS_CR33_CR35_LOCKS(s3)) {
+                uint8_t lock = 0x00;
+
+                if (svga->crtc[0x35] & 0x20) { /* LOCK HTMG */
+                    if (svga->crtcreg <= 0x05)
+                        lock = 0xff;
+                    else if (svga->crtcreg == 0x17)
+                        lock = 0x04;
+                }
+                if (svga->crtc[0x35] & 0x10) { /* LOCK VTMG */
+                    switch (svga->crtcreg) {
+                        case 0x06:
+                        case 0x10:
+                        case 0x15:
+                        case 0x16:
+                            lock = 0xff;
+                            break;
+                        case 0x07:
+                            lock = 0xad; /* bits 7, 5, 3, 2, 0 */
+                            break;
+                        case 0x09:
+                            lock = 0x20; /* bit 5 */
+                            break;
+                        case 0x11:
+                            lock = 0x0f; /* bits 3-0 */
+                            break;
+                        default:
+                            break;
+                    }
+                }
+                val = (svga->crtc[svga->crtcreg] & lock) | (val & ~lock);
+            }
 
             /* The accelerator runs from the FIFO thread, let it finish the
                queued writes before a register it depends on changes. The
@@ -4134,6 +4339,8 @@ s3_out(uint16_t addr, uint8_t val, void *priv)
                 case 0x5c:
                     if (s3->elsa_eeprom)
                         nmc93cxx_eeprom_write(s3->eeprom, !!(val & 0x80), !!(val & 0x40), !!(val & 0x10));
+                    else if (s3_mirage_eeprom(s3))
+                        nmc93cxx_eeprom_write(s3->eeprom, !!(val & 0x40), !!(val & 0x80), !!(val & 0x10));
 
                     if ((s3->card_type == S3_PHOENIX_VISION868) || (s3->card_type == S3_PHOENIX_VISION968) || (s3->card_type == S3_SPEA_MERCURY_P64V_RGB525)) {
                         /* The Phoenix Vision868/968 BIOSes, and the SPEA BIOS built on them,
@@ -4269,13 +4476,10 @@ s3_out(uint16_t addr, uint8_t val, void *priv)
                     s3_log("[%04X:%08X]: Write CRTC%02x=%02x.\n", CS, cpu_state.pc, svga->crtcreg, svga->crtc[svga->crtcreg]);
                     if (s3->chip == S3_86C928) {
                         if (s3->ramdac_type == BT48X) {
-                            if (val & 0x28) {
-                                svga->hwcursor_draw     = NULL;
-                                svga->dac_hwcursor_draw = bt48x_hwcursor_draw;
-                            } else {
-                                svga->hwcursor_draw     = s3_hwcursor_draw;
-                                svga->dac_hwcursor_draw = NULL;
-                            }
+                            /* The Bt485's own pointer goes by its CR2 bits 1-0 alone, CR55 bit 5 only
+                               sends the S3's to its pins (S3's Windows driver uses the DAC's in 16 colours
+                               with CR55 = 0). */
+                            svga->hwcursor_draw = (val & 0x28) ? NULL : s3_hwcursor_draw;
                         }
                     }
                     break;
@@ -4314,23 +4518,7 @@ s3_out(uint16_t addr, uint8_t val, void *priv)
 
                 case 0x67:
                     if (s3->chip >= S3_TRIO32) {
-                        switch (val >> 4) {
-                            case 3:
-                                svga->bpp = 15;
-                                break;
-                            case 5:
-                                svga->bpp = 16;
-                                break;
-                            case 7:
-                                svga->bpp = 24;
-                                break;
-                            case 13:
-                                svga->bpp = 32;
-                                break;
-                            default:
-                                svga->bpp = 8;
-                                break;
-                        }
+                        s3_trio_bpp(s3);
                     } else if (s3->chip == S3_VISION864) {
                         switch (val >> 4) {
                             case 2:
@@ -4469,6 +4657,12 @@ s3_in(uint16_t addr, void *priv)
             /* CR55 bit 2 turns a 3C8h read into a General Input Port read, where
                the cards that drive DDC from the General Output Port read the lines
                back: SDA on bit 0, and SCL on bit 1 (miro) or bit 5 (Phoenix). */
+            if ((addr == 0x3c8) && (s3->card_type == S3_SPEA_MIRAGE_86C805) && (svga->crtc[0x5c] & 0x20)) {
+                /* The V7 Mirage VL: its settings EEPROM's data out. The BIOS reads it here with
+                   CR5C bit 5 set, and leaves CR55 and CR40 alone on the local bus (CR36 bit 1
+                   clear): the board's own select is inferred from that. */
+                return 0xfe | nmc93cxx_eeprom_read(s3->eeprom);
+            }
             if ((addr == 0x3c8) && (svga->crtc[0x55] & 0x04)) {
                 switch (s3->card_type) {
                     case S3_MIRO_TRIO64V:
@@ -4478,10 +4672,21 @@ s3_in(uint16_t addr, void *priv)
                     case S3_PHOENIX_VISION968:
                     case S3_SPEA_MERCURY_P64V_RGB525:
                         return 0xde | (i2c_gpio_get_scl(s3->i2c) << 5) | i2c_gpio_get_sda(s3->i2c);
+                    case S3_SPEA_MIRAGE_86C801:
+                        /* The settings EEPROM's data out (CR40 bit 1 enables the port with CR55's bit). */
+                        if (svga->crtc[0x40] & 0x02)
+                            return 0xfe | nmc93cxx_eeprom_read(s3->eeprom);
+                        break;
                     default:
                         break;
                 }
             }
+
+            /* With RS3 and RS2 at 0, 3C7h reads the DAC status register, which is in the S3 chip
+               and not in the RAMDAC. */
+            if ((addr == 0x3c7) && !(svga->crtc[0x55] & 0x03) && !(svga->crtc[0x43] & 0x02) &&
+                ((s3->ramdac_type == BT48X) || (s3->ramdac_type == TVP3026) || (s3->ramdac_type == IBM_RGB)))
+                return svga->dac_status;
 
             rs2 = (svga->crtc[0x55] & 0x01) || !!(svga->crtc[0x43] & 2);
             switch (s3->ramdac_type) {
@@ -4792,6 +4997,39 @@ s3_render_4bpp_highres(svga_t *svga)
     svga->crtc[0x17] = cr17;
 }
 
+/* CR43 bit 7 doubles the horizontal counts (CR00 to CR05) on the 928, the 801/805 and later, in every
+   mode: a character clock is 16 DCLKs instead of 8. CR33 bit 5 only picks the blanking, and the streams
+   processor is no exception. */
+static int
+s3_hctr_x2(const s3_t *s3)
+{
+    return (s3->chip >= S3_86C928) && (s3->svga.crtc[0x43] & 0x80);
+}
+
+/* The 928 with a Bt485: the table of the enhanced modes already counts the modes of ELSA's BIOS that set
+   CR43 bit 7 and CR33 bit 5 (101h, 103h, 112h) with the doubling. */
+static int
+s3_bt485_928(const s3_t *s3)
+{
+    return (s3->chip == S3_86C928) && (s3->ramdac_type == BT48X);
+}
+
+/* The enhanced modes that BIOSes run with CR43 bit 7 (mostly 112h), where the table of the enhanced modes
+   gives the doubled line its time itself. */
+static int
+s3_enh_x2_timed(const s3_t *s3)
+{
+    const int bpp = s3->svga.bpp;
+
+    if (s3_bt485_928(s3))
+        return 1;
+    if (s3->chip > S3_86C805I)
+        return 0;
+    if (bpp == 24) /* not the PC-9821Ap2's 928, nor the 928 PCI boards with an AV9194 */
+        return (s3->chip >= S3_86C801) || ((s3->chip == S3_86C928PCI) && (s3->svga.getclock == icd2061_getclock));
+    return (bpp > 8) && (s3->chip != S3_86C805I);
+}
+
 static void
 s3_recalctimings(svga_t *svga)
 {
@@ -4806,13 +5044,19 @@ s3_recalctimings(svga_t *svga)
         /* In this mode, the dots per clock are always 8 or 16, never 9 or 18. */
         if (!svga->scrblank && svga->attr_palette_enable)
             svga->dots_per_clock = (svga->seqregs[1] & 8) ? 16 : 8;
-    } else {
-        if (!svga->scrblank && svga->attr_palette_enable && (svga->crtc[0x43] & 0x80)) {
-            /* TODO: In case of bug reports, disable 9-dots-wide character clocks in graphics modes. */
-            svga->dots_per_clock = ((svga->seqregs[1] & 1) ? 16 : 18);
-            /* CR43 bit 7 doubles all the horizontal parameters, the display width too. */
+    }
+
+    /* CR43 bit 7 doubles the horizontal parameters, the display width and the line's length in time
+       too (the dot clock stays the clock chip's). */
+    if (s3_hctr_x2(s3)) {
+        const int enh = svga->crtc[0x3a] & 0x10;
+
+        if (!(enh && s3_bt485_928(s3) && (svga->crtc[0x33] & 0x20))) {
+            svga->dots_per_clock <<= 1;
             svga->hdisp <<= 1;
         }
+        if (!(enh && s3_enh_x2_timed(s3)))
+            svga->char_width <<= 1;
     }
 
     svga->memaddr_latch |= (s3_ma_ext(s3) << 16);
@@ -5615,12 +5859,12 @@ s3_recalctimings(svga_t *svga)
                             case SC1502X: /*SC15025 RAMDAC*/
                                 if (svga->getclock == icd2061_getclock) { /*ICD2061 clock chip*/
                                     if (svga->dots_per_clock == 16) {
-                                        svga->dots_per_clock >>= 1;
-                                        svga->hdisp = (svga->hdisp << 1) / 3;
-                                        svga->dots_per_clock = (svga->dots_per_clock << 1) / 3;
-                                        svga->clock = (svga->clock * 4.0) / 3.0;
-                                        if (svga->hdisp == 640)
-                                            s3->width = 640;
+                                        /* CR43 bit 7 has doubled the width already (ELSA's 112h on the
+                                           Winner 1000: 640 packed 24-bit pixels, 60 Hz, 2048 bytes a line, so
+                                           CR50's engine width stays). */
+                                        svga->hdisp /= 3;
+                                        svga->dots_per_clock /= 3;
+                                        svga->clock *= 2.0;
                                     }
                                 } else if (svga->getclock == av9194_getclock) { /*AV9194 clock chip*/
                                     svga->hdisp = (svga->hdisp << 1) / 3;
@@ -5670,7 +5914,8 @@ s3_recalctimings(svga_t *svga)
                     case S3_TRIO64:
                     case S3_TRIO32:
                         svga->hdisp /= 3;
-                        svga->dots_per_clock /= 3;
+                        if (!s3_trio_mode12(s3))
+                            svga->dots_per_clock /= 3;
                         break;
 
                     default:
@@ -5761,19 +6006,19 @@ s3_recalctimings(svga_t *svga)
                         svga->dots_per_clock >>= 2;
                         break;
                     case S3_VISION868:
-                        /* HCTR x2 (CR43 bit 7) has already doubled dots_per_clock but not
-                           hdisp, so undo that doubling too, or the blanking (and overscan)
-                           widths come out twice as large as the active display. */
+                        /* Two bytes a DCLK, as at 15/16 bpp. */
                         switch (s3->ramdac_type) {
                             case ATT498: /*AT&T 498 RAMDAC*/
                                 if (svga->getclock == icd2061_getclock) { /*ICD2061 clock chip*/
                                     svga->hdisp >>= 2;
-                                    svga->dots_per_clock >>= (svga->dots_per_clock == 16) ? 2 : 1;
+                                    svga->dots_per_clock >>= 2;
+                                    svga->clock /= 2.0;
                                 }
                                 break;
                             case S3_SDAC: /*S3 SDAC/GENDAC RAMDAC with its clock chip*/
                                 svga->hdisp >>= 2;
-                                svga->dots_per_clock >>= (svga->dots_per_clock == 16) ? 2 : 1;
+                                svga->dots_per_clock >>= 2;
+                                svga->clock /= 2.0;
                                 break;
                             default:
                                 break;
@@ -5893,11 +6138,6 @@ s3_trio64v_recalctimings(svga_t *svga)
     int   clk_sel             = (svga->miscout >> 2) & 3;
     int   enhanced_8bpp_modes = 0;
 
-    if (!svga->scrblank && svga->attr_palette_enable && (svga->crtc[0x43] & 0x80)) {
-        /* TODO: In case of bug reports, disable 9-dots-wide character clocks in graphics modes. */
-        svga->dots_per_clock = ((svga->seqregs[1] & 1) ? 16 : 18);
-    }
-
     if ((svga->crtc[0x33] & 0x20) ||((svga->crtc[0x67] & 0xc) == 0xc)) {
         /* In this mode, the dots per clock are always 8 or 16, never 9 or 18. */
         if (!svga->scrblank && svga->attr_palette_enable)
@@ -5905,6 +6145,12 @@ s3_trio64v_recalctimings(svga_t *svga)
     }
 
     svga->hdisp = svga->hdisp_old;
+    if (s3_hctr_x2(s3)) {
+        /* CR43 bit 7 doubles the horizontal counts, the line's length in time too. */
+        svga->dots_per_clock <<= 1;
+        svga->hdisp <<= 1;
+        svga->char_width <<= 1;
+    }
     if (svga->crtc[0x5d] & 0x01)
         svga->htotal |= 0x100;
     if (svga->crtc[0x5d] & 0x02) {
@@ -6022,6 +6268,12 @@ s3_trio64v_recalctimings(svga_t *svga)
                     break;
                 case 24:
                     svga->render = svga_render_24bpp_highres;
+                    if (s3_trio_mode12(s3)) {
+                        /* Three DCLKs a pixel; CR43 bit 7 doubles the counts (ELSA's 112h). */
+                        svga->hdisp          = (svga->hdisp_time * ((svga->crtc[0x43] & 0x80) ? 16 : 8)) / 3;
+                        svga->dots_per_clock = (svga->crtc[0x43] & 0x80) ? 16 : 8;
+                        break;
+                    }
                     svga->hdisp /= 3;
                     svga->dots_per_clock /= 3;
                     break;
@@ -6150,11 +6402,21 @@ s3_linear_window_size(const s3_t *s3)
     }
 }
 
+/* Do the byte regions [base1, base1+size1) and [base2, base2+size2) overlap? */
+static bool
+s3_regions_overlap(uint32_t base1, uint32_t size1, uint32_t base2, uint32_t size2)
+{
+    return size1 && size2 && (base1 < base2 + size2) && (base2 < base1 + size1);
+}
+
 static void
 s3_updatemapping(s3_t *s3)
 {
     svga_t *svga = &s3->svga;
     xga_t  *xga  = (xga_t *) svga->xga;
+    /* The VGA window that CR31 bit 3 or GR06 bits 3-2 select, as set below.
+       Zero size means no window (VGA decoding disabled). */
+    uint32_t vga_base = 0, vga_size = 0;
 
     if (s3_is_pc98(s3)) {
         if (s3_is_pc98_wsn_v(s3)) {
@@ -6217,6 +6479,8 @@ s3_updatemapping(s3_t *s3)
         /* Enhanced mode forces 64kb at 0xa0000*/
         mem_mapping_set_addr(&svga->mapping, 0xa0000, 0x10000);
         svga->banked_mask = 0xffff;
+        vga_base          = 0xa0000;
+        vga_size          = 0x10000;
         if (xga_active && (svga->xga != NULL)) {
             xga->on = 0;
             mem_mapping_set_handler(&svga->mapping, svga->read, svga->readw, svga->readl, svga->write, svga->writew, svga->writel);
@@ -6226,10 +6490,14 @@ s3_updatemapping(s3_t *s3)
             case 0x0: /*128k at A0000*/
                 mem_mapping_set_addr(&svga->mapping, 0xa0000, 0x20000);
                 svga->banked_mask = 0xffff;
+                vga_base          = 0xa0000;
+                vga_size          = 0x20000;
                 break;
             case 0x4: /*64k at A0000*/
                 mem_mapping_set_addr(&svga->mapping, 0xa0000, 0x10000);
                 svga->banked_mask = 0xffff;
+                vga_base          = 0xa0000;
+                vga_size          = 0x10000;
                 if (xga_active && (svga->xga != NULL)) {
                     xga->on = 0;
                     mem_mapping_set_handler(&svga->mapping, svga->read, svga->readw, svga->readl, svga->write, svga->writew, svga->writel);
@@ -6238,10 +6506,14 @@ s3_updatemapping(s3_t *s3)
             case 0x8: /*32k at B0000*/
                 mem_mapping_set_addr(&svga->mapping, 0xb0000, 0x08000);
                 svga->banked_mask = 0x7fff;
+                vga_base          = 0xb0000;
+                vga_size          = 0x08000;
                 break;
             case 0xC: /*32k at B8000*/
                 mem_mapping_set_addr(&svga->mapping, 0xb8000, 0x08000);
                 svga->banked_mask = 0x7fff;
+                vga_base          = 0xb8000;
+                vga_size          = 0x08000;
                 break;
 
             default:
@@ -6261,7 +6533,17 @@ s3_updatemapping(s3_t *s3)
 
         if ((svga->crtc[0x58] & 0x10) || (s3->accel.advfunc_cntl & 0x10)) {
             /*Linear framebuffer*/
-            mem_mapping_disable(&svga->mapping);
+            /* Enabling linear addressing disables only the A0000h-AFFFFh
+               region, not the whole VGA window (Trio32/64 CR58 bit 4,
+               Vision964 CR58 bit 4, Trio64V+ CR58 bit 4): a VGA window at
+               B0000h or B8000h stays mapped. Turn the window off only when
+               it overlaps A0000h-AFFFFh. The 64K-at-A0000h banking exception
+               below is unchanged. GR06 = 00h (128K at A0000h-BFFFFh)
+               straddles the region; the books describe only the four whole
+               GR06 windows and never a partial one, so any overlap turns
+               the whole window off. */
+            if (s3_regions_overlap(vga_base, vga_size, 0xa0000, 0x10000))
+                mem_mapping_disable(&svga->mapping);
 
             s3->linear_size = s3_linear_window_size(s3);
             s3->linear_base &= ~(s3->linear_size - 1);
@@ -6271,6 +6553,10 @@ s3_updatemapping(s3_t *s3)
                 if (!(svga->crtc[0x53] & 0x10) && s3_vga_decoding_enabled(s3)) {
                     mem_mapping_set_addr(&svga->mapping, 0xa0000, 0x10000);
                     svga->banked_mask = 0xffff;
+                    /* The MMIO overlap test below must see this window,
+                       not the one GR06 selected. */
+                    vga_base = 0xa0000;
+                    vga_size = 0x10000;
                     s3_log("Actually enable banked mapping=%d.\n", svga->mapping.enable);
                 }
             } else {
@@ -6295,7 +6581,24 @@ s3_updatemapping(s3_t *s3)
         /* Memory mapped I/O. */
         s3_log("CRTC53=%02x, SEQREG9=%02x.\n", svga->crtc[0x53] & 0x18, svga->seqregs[9] & 0x80);
         if ((svga->crtc[0x53] & 0x10) || (s3->accel.advfunc_cntl & 0x20)) {
-            mem_mapping_disable(&svga->mapping);
+            /* The MMIO window takes A0000h-AFFFFh (Vision964 CR53 bit 4:
+               A0000h-A7FFFh image transfers, A8000h-AFFFFh command
+               registers; Trio32/64 13.3.1). On the Trio64V+/V2 (the chips
+               with CR53 bit 5, MMIO WIN), CR53 bit 5 moves it to
+               B8000h-BFFFFh and leaves A0000h-B7FFFh free for VGA memory
+               (Trio64V+ CR53 bit 5 and 15.3.1), so a VGA window at A0000h
+               or B0000h must stay mapped there. Turn the VGA window off
+               only when it overlaps the MMIO window; as with the linear
+               window above, GR06 = 00h straddles the region and turns the
+               whole window off. */
+            uint32_t mmio_base = 0xa0000, mmio_size = 0x10000;
+
+            if ((s3->chip >= S3_TRIO64V) && (svga->crtc[0x53] & 0x20)) {
+                mmio_base = 0xb8000;
+                mmio_size = 0x8000;
+            }
+            if (s3_regions_overlap(vga_base, vga_size, mmio_base, mmio_size))
+                mem_mapping_disable(&svga->mapping);
             if (s3->chip >= S3_TRIO64V) {
                 if (svga->crtc[0x53] & 0x20)
                     mem_mapping_set_addr(&s3->mmio_mapping, 0xb8000, 0x8000);
@@ -6383,6 +6686,7 @@ s3_accel_out(uint16_t port, uint8_t val, void *priv)
             case 0x4149:
             case 0x42e9:
                 s3->accel.subsys_cntl = (s3->accel.subsys_cntl & 0xff) | (val << 8);
+                s3->subsys_cntl       = val; /* The same register as MM8505: bits 8-11 enable the interrupts. */
                 if ((val & 0xc0) == 0x80) /* bits 15-14 = 10b: graphics engine reset */
                     s3_ge_reset(s3);
                 s3_update_irqs(s3);
@@ -6608,9 +6912,13 @@ s3_accel_in(uint16_t port, void *priv)
                 temp |= 0x02;
                 s3->force_busy = 0;
             }
+            /* RDT AVA stays set until the last of the image is read: a driver may poll it before
+               each read. */
             if (s3->data_available) {
-                temp |= 0x01;
-                s3->data_available = 0;
+                if (s3_cpu_dest(s3) && (s3->accel.sy >= 0))
+                    temp |= 0x01;
+                else
+                    s3->data_available = 0;
             }
             s3_log("Read port=%04x, val=%02x.\n", port, temp);
             return temp;
@@ -7096,6 +7404,11 @@ s3_accel_in(uint16_t port, void *priv)
                 return s3->accel.frgd_mix;
             }
             break;
+        case 0xb549:
+        case 0xb6e9:
+        case 0xb949:
+        case 0xbae9:
+            return (s3->card_type == S3_PC9801_85) ? 0x00 : 0xff;
 
         case 0xbd48:
         case 0xbee8:
@@ -7164,6 +7477,7 @@ s3_accel_in(uint16_t port, void *priv)
             break;
         case 0xbd49:
         case 0xbee9:
+            /* READ_SEL 5 returns PIX_CNTL with its write index A in bits 15-12. */
             if (s3->chip >= S3_86C928) {
                 if (s3_enable_fifo(s3))
                     s3_wait_fifo_idle(s3);
@@ -7182,7 +7496,7 @@ s3_accel_in(uint16_t port, void *priv)
                         case 0x4:
                             return s3->accel.multifunc[0x4] >> 8;
                         case 0x5:
-                            return s3->accel.multifunc[0xa] >> 8;
+                            return 0xa0 | ((s3->accel.multifunc[0xa] >> 8) & 0x0f);
                         case 0x6:
                             return s3->accel.multifunc[0xe] >> 8;
                         case 0x7:
@@ -7198,29 +7512,19 @@ s3_accel_in(uint16_t port, void *priv)
                             break;
                     }
                 } else {
+                    static const uint8_t indices[] = { 0, 1, 2, 3, 4, 0xa, 0xe };
+
                     temp = s3->accel.read_sel_reg & 7;
                     s3->accel.read_sel_reg = (s3->accel.read_sel_reg + 1) & 7;
-                    switch (temp) {
-                        case 0x0:
-                            return s3->accel.multifunc[0x0] >> 8;
-                        case 0x1:
-                            return s3->accel.multifunc[0x1] >> 8;
-                        case 0x2:
-                            return s3->accel.multifunc[0x2] >> 8;
-                        case 0x3:
-                            return s3->accel.multifunc[0x3] >> 8;
-                        case 0x4:
-                            return s3->accel.multifunc[0x4] >> 8;
-                        case 0x5:
-                            return s3->accel.multifunc[0xa] >> 8;
-                        case 0x6:
-                            return s3->accel.multifunc[0xe] >> 8;
-                        case 0x7:
-                            return (s3->accel.cmd >> 8) & ~0xf0;
+                    /* The 86C928 clears bits 15-13 of CMD, leaving bit 12 intact. */
+                    if (temp == 7)
+                        return (s3->accel.cmd >> 8) & ((s3->chip == S3_86C928) ? 0x1f : 0x0f);
 
-                        default:
-                            break;
-                    }
+                    const uint8_t index = indices[temp];
+                    temp2 = s3->accel.multifunc[index] >> 8;
+                    if (s3->card_type == S3_PC9801_85 || index == 0xa)
+                        return (index << 4) | (temp2 & 0x0f);
+                    return temp2;
                 }
                 return 0xff;
             }
@@ -7404,6 +7708,13 @@ s3_accel_in(uint16_t port, void *priv)
         case 0xe2e8:
             if (!s3_cpu_dest(s3))
                 break;
+            if (s3_read_across(s3)) {
+                const uint16_t bits = s3_read_across_next(s3);
+
+                s3->accel.pix_trans[0] = bits & 0xff;
+                s3->accel.pix_trans[1] = bits >> 8;
+                return s3->accel.pix_trans[0];
+            }
             READ_PIXTRANS_BYTE_IO(0);
             if (s3->accel.cmd & 0x100) {
                 switch (s3->accel.cmd & 0x600) {
@@ -7436,6 +7747,12 @@ s3_accel_in(uint16_t port, void *priv)
         case 0xe2e9:
             if (!s3_cpu_dest(s3))
                 break;
+            if (s3_read_across(s3)) {
+                /* A 16-bit bus size: the word's other byte. */
+                if (!(s3->accel.cmd & 0x200))
+                    s3->accel.pix_trans[1] = s3_read_across_next(s3) & 0xff;
+                return s3->accel.pix_trans[1];
+            }
             READ_PIXTRANS_BYTE_IO(1);
             if (s3->accel.cmd & 0x100) {
                 switch (s3->accel.cmd & 0x600) {
@@ -7548,7 +7865,9 @@ s3_accel_in_w(uint16_t port, void *priv)
         return 0xffff;
 
     if (port_pixtrans) {
-        if (s3_cpu_dest(s3)) {
+        if (s3_read_across(s3))
+            temp = s3_read_across_next(s3);
+        else if (s3_cpu_dest(s3)) {
             READ_PIXTRANS_WORD
 
             s3_log("PIXTRANS WORD READ=%04x.\n", s3->accel.cmd);
@@ -7602,7 +7921,10 @@ s3_accel_in_l(UNUSED(uint16_t port), void *priv)
     if (!s3->enable_8514)
         return 0xffffffff;
 
-    if (s3_cpu_dest(s3)) {
+    if (s3_read_across(s3)) {
+        temp = s3_read_across_next(s3);
+        temp |= (uint32_t) s3_read_across_next(s3) << 16;
+    } else if (s3_cpu_dest(s3)) {
         READ_PIXTRANS_LONG
 
         s3_log("PIXTRANS LONG READ=%04x.\n", s3->accel.cmd);
@@ -7686,7 +8008,8 @@ s3_accel_write(uint32_t addr, uint8_t val, void *priv)
                     s3_update_irqs(s3);
                     break;
                 case 0x8505:
-                    s3->subsys_cntl = val;
+                    s3->subsys_cntl       = val;
+                    s3->accel.subsys_cntl = (s3->accel.subsys_cntl & 0xff) | (val << 8);
                     if ((val & 0xc0) == 0x80) /* bits 15-14 = 10b: graphics engine reset */
                         s3_ge_reset(s3);
                     s3_update_irqs(s3);
@@ -7914,7 +8237,8 @@ s3_accel_write_l(uint32_t addr, uint32_t val, void *priv)
 
                 case 0x8504:
                     s3->subsys_stat &= ~(val & 0xff);
-                    s3->subsys_cntl = (val >> 8);
+                    s3->subsys_cntl       = (val >> 8);
+                    s3->accel.subsys_cntl = val;
                     if ((val & 0xc000) == 0x8000) /* bits 15-14 = 10b: graphics engine reset */
                         s3_ge_reset(s3);
                     s3_update_irqs(s3);
@@ -7970,6 +8294,9 @@ s3_accel_read(uint32_t addr, void *priv)
                 return s3->subsys_stat;
             case 0x8505:
                 return s3->subsys_cntl;
+            case 0x18080 ... 0x1809f:
+                /* Video Engine registers: ELSA's NT 4.0 driver polls the busy bit with a byte read of 1809Fh. */
+                return s3_accel_read_l(addr & ~3, priv) >> ((addr & 3) * 8);
             default:
                 return s3_accel_in(addr & 0xffff, priv);
         }
@@ -7977,6 +8304,8 @@ s3_accel_read(uint32_t addr, void *priv)
     } else {
         if (addr & 0x8000) {
             temp = s3_accel_in(addr & 0xffff, priv);
+        } else if (s3_read_across(s3)) {
+            temp = s3_read_across_next(s3) & 0xff;
         } else if (s3_cpu_dest(s3)) {
             READ_PIXTRANS_BYTE_MM
 
@@ -8052,6 +8381,8 @@ s3_accel_read_w(uint32_t addr, void *priv)
                 temp = s3_accel_read((addr & 0xfffe), priv);
                 temp |= s3_accel_read((addr & 0xfffe) + 1, priv) << 8;
             }
+        } else if (s3_read_across(s3)) {
+            temp = s3_read_across_next(s3);
         } else if (s3_cpu_dest(s3)) {
             READ_PIXTRANS_WORD
 
@@ -8188,14 +8519,14 @@ s3_accel_read_l(uint32_t addr, void *priv)
                     s3_wait_fifo_idle(s3);
                 temp = s3->videoengine.cntl;
                 if (s3->bpp == 1) { /*The actual bpp is decided by the guest when idf is the same as odf*/
-                    if (s3->videoengine.idf == 0 && s3->videoengine.odf == 0) {
+                    if (!(s3->videoengine.cntl & 0x00770000)) {
                         if (svga->bpp == 15)
                             temp |= 0x600000;
                         else
                             temp |= 0x700000;
                     }
                 } else if (s3->bpp > 1) {
-                    if (s3->videoengine.idf == 0 && s3->videoengine.odf == 0)
+                    if (!(s3->videoengine.cntl & 0x00770000))
                         temp |= 0x300000;
                 }
                 break;
@@ -8240,6 +8571,9 @@ s3_accel_read_l(uint32_t addr, void *priv)
             temp |= s3_accel_read((addr & 0xfffc) + 1, priv) << 8;
             temp |= s3_accel_read((addr & 0xfffc) + 2, priv) << 16;
             temp |= s3_accel_read((addr & 0xfffc) + 3, priv) << 24;
+        } else if (s3_read_across(s3)) {
+            temp = s3_read_across_next(s3);
+            temp |= (uint32_t) s3_read_across_next(s3) << 16;
         } else if (s3_cpu_dest(s3)) {
             READ_PIXTRANS_LONG
 
@@ -9317,384 +9651,404 @@ polygon_end(s3_t *s3)
         svga->changedvram[((addr) & s3->vram_mask) >> 12] = svga->monitor->mon_changeframecount;                           \
     }
 
-static __inline void
-convert_to_rgb32(const int idf, const int is_yuv, const uint32_t val,
-                 uint8_t *r, uint8_t *g, uint8_t *b,
-                 uint8_t *r2, uint8_t *g2, uint8_t *b2)
+/* Bytes of the source line, from 8098h in display memory or as sent by the CPU. */
+static uint32_t
+s3_visionx68_video_engine_read(const s3_t *s3, uint32_t offs, int bytes)
 {
-    static double dR  = 0.0;
-    static double dg  = 0.0;
-    static double db  = 0.0;
-    static double dY1 = 0.0;
-    static double dCr = 0.0;
-    static double dY2 = 0.0;
-    static double dCb = 0.0;
-    static double dU  = 0.0;
-    static double dV  = 0.0;
+    uint32_t val = 0;
 
-    switch (idf) {
-        case 0: /* 8 bpp, RGB 3-3-2 */
-            dR = (double) ((val >> 5) & 0x07);
-            dg = (double) ((val >> 2) & 0x07);
-            db = (double) (val & 0x03);
-            dR = (dR / 7.0) * 255.0;
-            dg = (dg / 7.0) * 255.0;
-            db = (db / 3.0) * 255.0;
-            break;
-        case 3: /* 32bpp, RGB 8-8-8 */
-            dR = (double) ((val >> 16) & 0xff);
-            dg = (double) ((val >> 8) & 0xff);
-            db = (double) (val & 0xff);
-            break;
-        case 4: /* YCbCr */
-            if (is_yuv) {
-                dU  = ((double) (val & 0xff)) - 128.0;
-                dY1 = (double) ((val >> 8) & 0xff);
-                dY1 = (298.0 * (dY1 - 16.0)) / 256.0;
-                dV  = ((double) ((val >> 16) & 0xff)) - 128.0;
-                dY2 = (double) ((val >> 24) & 0xff);
-                dY2 = (298.0 * (dY2 - 16.0)) / 256.0;
-
-                dR = (309.0 * dV) / 256.0;
-                dg = ((100.0 * dU) + (208.0 * dV)) / 256.0;
-                db = (516.0 * dU) / 256.0;
-            } else {
-                dY1 = (double) (val & 0xff);
-                dCr = ((double) ((val >> 8) & 0xff)) - 128.0;
-                dY2 = (double) ((val >> 16) & 0xff);
-                dCb = ((double) ((val >> 24) & 0xff)) - 128.0;
-
-                dR = (359.0 * dCr) / 256.0;
-                dg = ((88.0 * dCb) + (183.0 * dCr)) / 2560.0;
-                db = (453.0 * dCr) / 256.0;
-            }
-
-            *r = (uint8_t) round(dY1 + dR);
-            CLAMP(*r);
-            *g = (uint8_t) round(dY1 - dg);
-            CLAMP(*g);
-            *b = (uint8_t) round(dY1 + db);
-            CLAMP(*b);
-
-            *r2 = (uint8_t) round(dY2 + dR);
-            CLAMP(*r2);
-            *g2 = (uint8_t) round(dY2 - dg);
-            CLAMP(*g2);
-            *b2 = (uint8_t) round(dY2 + db);
-            CLAMP(*b2);
-            return;
-        case 5: /* 16bpp, raw */
-        case 7: /* 16bpp, RGB 5-6-5 */
-            dR = (double) ((val >> 11) & 0x1f);
-            dg = (double) ((val >> 5) & 0x03f);
-            db = (double) (val & 0x1f);
-            dR = (dR / 31.0) * 255.0;
-            dg = (dg / 63.0) * 255.0;
-            db = (db / 31.0) * 255.0;
-            break;
-        case 6: /* 15bpp, RGB 5-5-5 */
-            dR = (double) ((val >> 10) & 0x1f);
-            dg = (double) ((val >> 5) & 0x01f);
-            db = (double) (val & 0x1f);
-            dR = (dR / 31.0) * 255.0;
-            dg = (dg / 31.0) * 255.0;
-            db = (db / 31.0) * 255.0;
-            break;
-
-        default:
-            break;
+    for (int b = 0; b < bytes; b++) {
+        if (s3->videoengine.host_data)
+            val |= s3->videoengine.host[MIN(offs + b, sizeof(s3->videoengine.host) - 1)] << (8 * b);
+        else
+            val |= s3->svga.vram[(s3->videoengine.src_base + offs + b) & s3->vram_mask] << (8 * b);
     }
-
-    *r = (uint8_t) round(dR);
-    *g = (uint8_t) round(dg);
-    *b = (uint8_t) round(db);
+    return val;
 }
 
-static __inline void
-convert_from_rgb32(const int idf, const int odf, const int is_yuv, uint32_t *val,
-                   const uint8_t r, const uint8_t g, const uint8_t b,
-                   const uint8_t r2, const uint8_t g2, const uint8_t b2)
-{
-    static double dR  = 0.0;
-    static double dg  = 0.0;
-    static double db  = 0.0;
-    static double dr2 = 0.0;
-    static double dg2 = 0.0;
-    static double db2 = 0.0;
-    static double dY1 = 0.0;
-    static double dCr = 0.0;
-    static double dY2 = 0.0;
-    static double dCb = 0.0;
-    static double dU  = 0.0;
-    static double dV  = 0.0;
-
-    dR = (double) r;
-    dg = (double) g;
-    db = (double) b;
-
-    switch (odf) {
-        case 0: /* 8 bpp, RGB 3-3-2 */
-            switch (idf) {
-                case 3:
-                    *val = (((uint32_t) round(dR)) << 16) + (((uint32_t) round(dg)) << 8) + ((uint32_t) round(db));
-                    break;
-                case 5:
-                case 7:
-                    dR   = (dR / 255.0) * 31.0;
-                    dg   = (dg / 255.0) * 63.0;
-                    db   = (db / 255.0) * 31.0;
-                    *val = (((uint32_t) round(dR)) << 11) + (((uint32_t) round(dg)) << 5) + ((uint32_t) round(db));
-                    break;
-                case 6:
-                    dR   = (dR / 255.0) * 31.0;
-                    dg   = (dg / 255.0) * 31.0;
-                    db   = (db / 255.0) * 31.0;
-                    *val = (((uint32_t) round(dR)) << 10) + (((uint32_t) round(dg)) << 5) + ((uint32_t) round(db));
-                    break;
-                case 0:
-                default:
-                    dR   = (dR / 255.0) * 7.0;
-                    dg   = (dg / 255.0) * 7.0;
-                    db   = (db / 255.0) * 3.0;
-                    *val = (((uint32_t) round(dR)) << 5) + (((uint32_t) round(dg)) << 2) + ((uint32_t) round(db));
-                    break;
-            }
-            break;
-        case 3: /* 32bpp, RGB 8-8-8 */
-            *val = (((uint32_t) round(dR)) << 16) + (((uint32_t) round(dg)) << 8) + ((uint32_t) round(db));
-            break;
-        case 4: /* YCbCr */
-            dr2 = (double) r2;
-            dg2 = (double) g2;
-            db2 = (double) b2;
-
-            if (is_yuv) {
-                dU  = ((113046.0 * dg2) - (71552.0 * dr2) - (69488.0 * db2)) / 28509.0;
-                dV  = ((3328.0 * dr2) + (800.0 * db2) - (4128.0 * dg2)) / 663.0;
-                dY1 = dR - ((309 * dV) / 256.0);
-                dY2 = dr2 - ((309 * dV) / 256.0);
-
-                *val = ((uint32_t) round(dU)) + (((uint32_t) round(dY1)) << 8) + (((uint32_t) round(dV)) << 16) + (((uint32_t) round(dY2)) << 24);
-            } else {
-                dCr = ((128.0 * db2) - (128.0 * dr2)) / 47.0;
-                dCb = ((128.0 * dr2) - (128.0 * dg2) - (271.0 * dCr)) / 44.0;
-                dY1 = dR - ((359.0 * dCr) / 256.0);
-                dY2 = dr2 - ((359.0 * dCr) / 256.0);
-
-                *val = ((uint32_t) round(dY1)) + (((uint32_t) round(dCr)) << 8) + (((uint32_t) round(dY2)) << 16) + (((uint32_t) round(dCb)) << 24);
-            }
-            return;
-        case 5: /* 16bpp, raw */
-        case 7: /* 16bpp, RGB 5-6-5 */
-            dR   = (dR / 255.0) * 31.0;
-            dg   = (dg / 255.0) * 63.0;
-            db   = (db / 255.0) * 31.0;
-            *val = (((uint32_t) round(dR)) << 11) + (((uint32_t) round(dg)) << 5) + ((uint32_t) round(db));
-            break;
-        case 6: /* 15bpp, RGB 5-5-5 */
-            dR   = (dR / 255.0) * 31.0;
-            dg   = (dg / 255.0) * 31.0;
-            db   = (db / 255.0) * 31.0;
-            *val = (((uint32_t) round(dR)) << 10) + (((uint32_t) round(dg)) << 5) + ((uint32_t) round(db));
-            break;
-
-        default:
-            break;
-    }
-}
-
-/*To Do: Dithering, color space conversion.*/
+/* Source pixel j of the line: its components widened to 8 bits with zeros (RGB), or Y, Cb, Cr (U, V) of
+   its pair (4:2:2: bytes Y0 Cb Y1 Cr). */
 static void
-s3_visionx68_video_engine_op(uint32_t cpu_dat, s3_t *s3)
+s3_visionx68_video_engine_fetch(const s3_t *s3, int fmt, int j, int *c)
 {
-    svga_t   *svga   = &s3->svga;
-    uint32_t  dest   = 0x00000000;
-    uint8_t   r      = 0x00;
-    uint8_t   g      = 0x00;
-    uint8_t   b      = 0x00;
-    uint8_t   r2     = 0x00;
-    uint8_t   g2     = 0x00;
-    uint8_t   b2     = 0x00;
-    uint8_t  *vram = svga->vram;
-    uint32_t  dda    = 0;
-    uint32_t  diff   = 0;
-    int32_t   k2     = 0;
-    int       count  = -1;
-    const int idf    = s3->videoengine.idf;
-    const int odf    = s3->videoengine.odf;
-    const int host   = s3->videoengine.host_data;
-    const int is_yuv = s3->videoengine.yuv;
-    uint32_t  src;
-    int       x_mul = s3->bpp + 1;
+    if (fmt == 4) {
+        c[0] = s3_visionx68_video_engine_read(s3, j * 2, 1);
+        c[1] = s3_visionx68_video_engine_read(s3, ((j >> 1) * 4) + 1, 1);
+        c[2] = s3_visionx68_video_engine_read(s3, ((j >> 1) * 4) + 3, 1);
+        return;
+    }
 
-    k2   = s3->videoengine.k2 - 0x700;
-    dda  = s3->videoengine.dda_init_accumulator - 0xf00;
-    diff = 0xff - k2;
+    const uint32_t val = s3_visionx68_video_engine_read(s3, j * s3_ve_bytes[fmt], s3_ve_bytes[fmt]);
+
+    for (int i = 0; i < 3; i++)
+        c[i] = ((val >> s3_ve_shift[fmt][i]) & ((1 << s3_ve_width[fmt][i]) - 1)) << (8 - s3_ve_width[fmt][i]);
+}
+
+/* A chroma term of the YCbCr conversion: k / 2^n times c, rounded in sign and magnitude. */
+static int
+s3_visionx68_video_engine_term(int k, int n, int c)
+{
+    const int m = ((k * abs(c)) + (1 << (n - 1))) >> n;
+
+    return (c < 0) ? -m : m;
+}
+
+/* Colour space conversion (8088h bit 30) to RGB 8-8-8, measured on a real Vision968:
+   - YCbCr (bit 19 = 0): Y clamped to 16..235, Cb and Cr to 16..240, then BT.601 with these integer terms, each
+     rounded on its own (exact on all measured pixels; red's and blue's chroma terms have one bit less).
+   - YUV (bit 19 = 1): U and V are signed bytes, Y is taken as it is, coefficients close to full-range BT.601. The
+     chip's rounding is not known: this linear fit is within 1 of the measured values for 97 % of them. */
+static void
+s3_visionx68_video_engine_csc(int yuv, const int *c, int *rgb)
+{
+    int r;
+    int g;
+    int b;
+
+    if (yuv) {
+        const int u = (int8_t) c[1];
+        const int v = (int8_t) c[2];
+
+        r = c[0] + (((1422 * v) + 1402) >> 10);
+        g = c[0] + (((-346 * u) - (725 * v) - 530) >> 10);
+        b = c[0] + (((1800 * u) + 1640) >> 10);
+    } else {
+        const int y  = MIN(MAX(c[0], 16), 235) - 16;
+        const int cb = MIN(MAX(c[1], 16), 240) - 128;
+        const int cr = MIN(MAX(c[2], 16), 240) - 128;
+        const int f  = ((2385 * y) + 986) >> 11;
+
+        r = f + (2 * s3_visionx68_video_engine_term(6537, 13, cr));
+        g = f - s3_visionx68_video_engine_term(801, 11, cb) - s3_visionx68_video_engine_term(6677, 13, cr);
+        b = f + (2 * s3_visionx68_video_engine_term(4131, 12, cb));
+    }
+    rgb[0] = MIN(MAX(r, 0), 255);
+    rgb[1] = MIN(MAX(g, 0), 255);
+    rgb[2] = MIN(MAX(b, 0), 255);
+}
+
+/* RGB 8-8-8 to an output format. With dithering (8088h bit 29) the 8x8 Bayer value of the pixel (line counter and
+   pixel in the line), scaled to the component's step, is added before cutting. With 8088h bit 28 3-3-2 goes through
+   the output table: 256 values onto palette entries 10-245, 20 adjacent pairs merged. */
+static uint32_t
+s3_visionx68_video_engine_pack(const s3_t *s3, int fmt, const int *rgb, int k)
+{
+    const int dither = s3->videoengine.dither ? s3_ve_bayer[s3->videoengine.dm_index & 7][k & 7] : 0;
+    uint32_t  val    = 0;
+
+    if (fmt == 3)
+        return (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
+
+    for (int i = 0; i < 3; i++) {
+        const int w = s3_ve_width[fmt][i];
+
+        val |= MIN((rgb[i] + ((dither << (8 - w)) >> 6)) >> (8 - w), (1 << w) - 1) << s3_ve_shift[fmt][i];
+    }
+    if ((fmt == 0) && (s3->videoengine.cntl & (1 << 28)))
+        val = 10 + val - (((val * 20) + 124) >> 8);
+    return val;
+}
+
+typedef struct s3_ve_dda_t {
+    int32_t e;
+    int32_t k1;
+    int32_t k2;
+    int32_t i;
+    int     shrink;
+} s3_ve_dda_t;
+
+/* The source pixel for the next destination pixel. Stretch (808Ch bit 31 = 0): source pixel i, then if the
+   accumulator is >= 0 i advances and K2 is added, else K1. Shrink: the same per source pixel j: if the accumulator
+   is >= 0 pixel j - 1 is written (none at j = 0) and K2 is added, else K1. */
+static int32_t
+s3_visionx68_video_engine_dda(s3_ve_dda_t *dda)
+{
+    if (dda->shrink) {
+        for (int guard = 0; guard < 0x10000; guard++) {
+            const int32_t j = dda->i++;
+
+            if (dda->e >= 0) {
+                dda->e += dda->k2;
+                if (j > 0)
+                    return j - 1;
+            } else
+                dda->e += dda->k1;
+        }
+        return dda->i;
+    }
+
+    const int32_t i = dda->i;
+
+    if (dda->e >= 0) {
+        dda->i++;
+        dda->e += dda->k2;
+    } else
+        dda->e += dda->k1;
+    return i;
+}
+
+/* CPU data down a column: the destination step is the pitch, not the 4 or 8 bytes of one memory write. */
+static int
+s3_visionx68_video_engine_vertical(const s3_t *s3)
+{
+    return s3->videoengine.host_data && (s3->videoengine.dst_step != 4) && (s3->videoengine.dst_step != 8);
+}
+
+/* Video Engine: each 809Ch write draws one line, a stretch or shrink from 8098h, or from the CPU's data, to 809Ch;
+   the driver does the vertical scaling by choosing the lines. Measured on a
+   real Vision968 (SPEA V7-Mercury P-64V) with SPEA's and ELSA's DirectDraw blits and sweeps of the registers:
+   - DDA (s3_visionx68_video_engine_dda()): the accumulator starts at half of 8088h bits 11-0 (signed); K1 and K2 are
+     808Ch bits 26-16 and 10-0 (signed). A stretch reads source pixels up to K1 - 1 and repeats the last; 4:2:2
+     repeats the last pair instead, its two Y values in turn. A shrink reads on.
+   - 8094h: the first START (bits 27-16) pixels of the DDA's sequence are skipped, then LENGTH (bits 11-0) pixels
+     are written from 809Ch on.
+   - Filter (8088h bit 31) on the input's components widened to 8 bits (Y, Cb, Cr before a conversion), over the
+     stretched pixels r[]: 01 = 2-4-2 of r[k-1..k+1], 10 = 1-2-2-2-1 of r[k-2..k+2], 00 = bilinear between source
+     pixels i and i + 1, weight 0 at the first pixel taken from a source pixel and round(8 * j / L) eighths, at
+     most 5, at its j-th repeat of L; the first source pixel of a line ramps up to 5/8 instead. The sum of eighths
+     is rounded at a half and cut back to the component's width.
+   - The same format in and out is copied (unused bits 0); others go through RGB 8-8-8, see the helpers above.
+   - Key mask (8088h bit 26): one bit per pixel from the start of the 8 bytes the destination starts in, sent to
+     the data window after the 809Ch write; a pixel is written where its bit equals 808Ch bit 29 (the opposite of
+     the book's description of that bit).
+   - The dithering matrix index (8088h bits 25-23) counts the lines.
+   Not modelled: with the accumulator starting at 0 or more (no driver does that), the real engine sometimes reads
+   source pixel K1 too; a shrink to 1 or 2 pixels leaves it busy for good; 8090h steps other than the drivers' 8/8
+   are not measured. */
+static void
+s3_visionx68_video_engine_line(s3_t *s3)
+{
+    svga_t     *svga      = &s3->svga;
+    int32_t    *idx       = s3->videoengine.idx;
+    const int   idf       = s3->videoengine.idf;
+    const int   odf       = s3->videoengine.odf;
+    const int   bytes     = s3_ve_bytes[odf];
+    const int   step      = s3_visionx68_video_engine_vertical(s3) ? s3->videoengine.dst_step : bytes;
+    const int   mode      = (s3->videoengine.cntl & 0x80000000) ? ((s3->videoengine.stretch_filt_const >> 14) & 3) : 3;
+    const int   csc       = (idf == 4) && (s3->videoengine.cntl & (1 << 30)) && (odf != 4) && (odf != 5);
+    const int   len       = s3->videoengine.crop & 0xfff;
+    const int   start     = (s3->videoengine.crop >> 16) & 0xfff;
+    const int   n         = start + len + 2;
+    const int   lead      = (s3->videoengine.dest_base & 7) / bytes;
+    const int   sense     = !!(s3->videoengine.stretch_filt_const & (1 << 29));
+    s3_ve_dda_t dda       = { 0 };
+    int32_t     last      = 0;
+    int         run_start = 0;
+    int         run_len   = 0;
+
+    dda.e      = s3->videoengine.cntl & 0xfff;
+    dda.k1     = (s3->videoengine.stretch_filt_const >> 16) & 0x7ff;
+    dda.k2     = s3->videoengine.stretch_filt_const & 0x7ff;
+    dda.shrink = s3->videoengine.scale_down;
+    if (dda.e & 0x800)
+        dda.e -= 0x1000;
+    if (dda.k1 & 0x400)
+        dda.k1 -= 0x800;
+    if (dda.k2 & 0x400)
+        dda.k2 -= 0x800;
+    /* Halving rounds down. */
+    dda.e = (dda.e >= 0) ? (dda.e / 2) : -((1 - dda.e) / 2);
+    last  = dda.k1 - 1;
+
+    /* Formats the book has no path for: RGB to 4:2:2 or raw, raw to anything else. */
+    if (!len || (dda.k1 <= 0) || ((idf != 4) && (idf != 5) && ((odf == 4) || (odf == 5))) || ((idf == 5) != (odf == 5)))
+        return;
 
     s3->videoengine.busy = 1;
 
-    if (host) {
-        if ((idf == 0) && (odf == 0)) {
-            if (s3->bpp == 0)
-                count = 4;
-            else if (s3->bpp == 1)
-                count = 2;
-            else
-                count = 1;
-        } else {
-            if (idf == 0)
-                count = 4;
-            else if (idf >= 2)
-                count = 1;
-            else
-                count = 2;
-        }
+    /* RGB repeats its last source pixel; 4:2:2 is clamped by pairs when it is read. */
+    for (int k = 0; k < n; k++) {
+        idx[k] = s3_visionx68_video_engine_dda(&dda);
+        if (!dda.shrink && (idf != 4))
+            idx[k] = MIN(idx[k], last);
     }
 
-    if (s3->videoengine.input == 1) {
-        if (s3->videoengine.scale_down) {
-            if (s3->bpp > 1) {
-                s3->videoengine.sx        = (int32_t) (k2 - dda + diff);
-                s3->videoengine.sx_backup = s3->videoengine.len - s3->videoengine.start;
+    for (int k = start; k < (start + len); k++) {
+        const int p    = k - start;
+        int       c[3] = { 0, 0, 0 };
+        uint32_t  out;
+
+        if ((k == 0) || (idx[k] != idx[k - 1])) {
+            /* A new source pixel: find how many destination pixels take it. */
+            run_start = k;
+            run_len   = 1;
+            while (((k + run_len) < n) && (idx[k + run_len] == idx[k]))
+                run_len++;
+            if ((k + run_len) == n) {
+                /* The run goes on past the pixels computed: follow the DDA further. */
+                s3_ve_dda_t more = dda;
+
+                while (run_len < 0x2000) {
+                    int32_t j = s3_visionx68_video_engine_dda(&more);
+
+                    if (!more.shrink && (idf != 4))
+                        j = MIN(j, last);
+                    if (j != idx[k])
+                        break;
+                    run_len++;
+                }
+            }
+        }
+
+        if ((s3->videoengine.cntl & (1 << 26)) && (((s3->videoengine.mask[(lead + p) >> 5] >> ((lead + p) & 31)) & 1) != sense))
+            continue;
+
+        if (idf == 5)
+            out = s3_visionx68_video_engine_read(s3, idx[k] * 2, 2);
+        else {
+            int px[5][3];
+            int w[5];
+            int taps;
+            int first;
+
+            if (mode == 1) {
+                taps  = 3;
+                first = -1;
+                w[0]  = 2;
+                w[1]  = 4;
+                w[2]  = 2;
+            } else if (mode == 2) {
+                taps  = 5;
+                first = -2;
+                w[0]  = 1;
+                w[1]  = 2;
+                w[2]  = 2;
+                w[3]  = 2;
+                w[4]  = 1;
+            } else if (mode == 0) {
+                const int j = k - run_start;
+
+                taps  = 2;
+                first = 0;
+                w[1]  = (run_start == 0) ? MAX(0, 5 - (run_len - 1 - j)) : MIN(5, ((16 * j) + run_len) / (2 * run_len));
+                w[0]  = 8 - w[1];
             } else {
-                s3->videoengine.sx        = (int32_t) (k2 - dda + diff - 1);
-                s3->videoengine.sx_backup = s3->videoengine.len - s3->videoengine.start - 1;
-            }
-            s3->videoengine.sx_scale_inc = (double) (s3->videoengine.sx_backup >> 1);
-            s3->videoengine.sx_scale_inc = s3->videoengine.sx_scale_inc / (double) (s3->videoengine.sx >> 1);
-        } else {
-            s3->videoengine.sx_scale     = (double) (s3->videoengine.k1 - 2);
-            s3->videoengine.sx_scale_dec = (s3->videoengine.sx_scale / (double) (s3->videoengine.len - s3->videoengine.start - 2));
-
-            if (s3->videoengine.sx_scale_dec >= 0.5) {
-                s3->videoengine.sx_scale++;
-            }
-        }
-
-        if (s3->bpp == 0) {
-            s3->videoengine.dest = s3->videoengine.dest_base + (s3->width * x_mul);
-            s3->videoengine.src  = s3->videoengine.src_base + (s3->width * x_mul);
-        } else if (s3->bpp == 1) {
-            s3->videoengine.dest = (s3->videoengine.dest_base >> 1) + (s3->width * x_mul);
-            s3->videoengine.src  = (s3->videoengine.src_base >> 1) + (s3->width * x_mul);
-        } else {
-            s3->videoengine.dest = (s3->videoengine.dest_base >> 2) + (s3->width * x_mul);
-            s3->videoengine.src  = (s3->videoengine.src_base >> 2) + (s3->width * x_mul);
-        }
-        s3->videoengine.input = 2;
-        s3->videoengine.cx    = 0.0;
-        s3->videoengine.dx    = 0.0;
-    }
-
-    s3_log("VideoEngine count=%d.\n", count);
-    while (count) {
-        if (host) /*Source data is CPU*/
-            src = cpu_dat;
-        else { /*Source data is display memory*/
-            READ(s3->videoengine.src + lround(s3->videoengine.cx * x_mul), src);
-        }
-
-        convert_to_rgb32(idf, is_yuv, src, &r, &g, &b, &r2, &g2, &b2);
-
-        convert_from_rgb32(idf, odf, is_yuv, &dest, r, g, b, r2, g2, b2);
-
-        WRITE(s3->videoengine.dest + lround(s3->videoengine.dx * x_mul), dest);
-
-        if (s3->videoengine.scale_down) { /*Data shrink*/
-            s3->videoengine.dx += s3->videoengine.sx_scale_inc;
-            if (!host)
-                s3->videoengine.cx += s3->videoengine.sx_scale_inc;
-
-            s3->videoengine.sx--;
-
-            if (host) {
-                if (s3->bpp == 0)
-                    cpu_dat >>= 8;
-                else
-                    cpu_dat >>= 16;
-
-                count--;
+                taps  = 1;
+                first = 0;
+                w[0]  = 8;
             }
 
-            if (s3->videoengine.sx < 0) {
-                if (s3->bpp > 1) {
-                    s3->videoengine.sx        = (int32_t) (k2 - dda + diff);
-                    s3->videoengine.sx_backup = s3->videoengine.len - s3->videoengine.start;
-                } else {
-                    s3->videoengine.sx        = (int32_t) (k2 - dda + diff - 1);
-                    s3->videoengine.sx_backup = s3->videoengine.len - s3->videoengine.start - 1;
-                }
-                s3->videoengine.sx_scale_inc = (double) (s3->videoengine.sx_backup >> 1);
-                s3->videoengine.sx_scale_inc = s3->videoengine.sx_scale_inc / (double) (s3->videoengine.sx >> 1);
+            for (int t = 0; t < taps; t++) {
+                /* Bilinear takes the next source pixel, the others neighbouring destination pixels. */
+                int32_t j = (mode == 0) ? (idx[k] + t) : idx[MAX(k + first + t, 0)];
 
-                s3->videoengine.cx = 0.0;
-                s3->videoengine.dx = 0.0;
-
-                if (s3->bpp == 0) {
-                    s3->videoengine.dest = s3->videoengine.dest_base + (s3->width * x_mul);
-                    s3->videoengine.src  = s3->videoengine.src_base + (s3->width * x_mul);
-                } else if (s3->bpp == 1) {
-                    s3->videoengine.dest = (s3->videoengine.dest_base >> 1) + (s3->width * x_mul);
-                    s3->videoengine.src  = (s3->videoengine.src_base >> 1) + (s3->width * x_mul);
-                } else {
-                    s3->videoengine.dest = (s3->videoengine.dest_base >> 2) + (s3->width * x_mul);
-                    s3->videoengine.src  = (s3->videoengine.src_base >> 2) + (s3->width * x_mul);
-                }
-
-                if (s3->videoengine.input >= 1) {
-                    s3->videoengine.busy = 0;
-                    return;
-                }
-            }
-        } else { /*Data stretch*/
-            s3->videoengine.dx++;
-
-            s3->videoengine.sx_scale -= s3->videoengine.sx_scale_dec;
-            s3->videoengine.sx_scale_backup = (s3->videoengine.sx_scale - s3->videoengine.sx_scale_dec);
-
-            s3->videoengine.sx           = lround(s3->videoengine.sx_scale);
-            s3->videoengine.sx_scale_int = lround(s3->videoengine.sx_scale_backup);
-
-            if (s3->videoengine.sx > s3->videoengine.sx_scale_int) {
-                if (host) {
-                    if (s3->bpp == 0)
-                        cpu_dat >>= 8;
+                if (!dda.shrink) {
+                    if (idf == 4)
+                        j = (MIN(j >> 1, last >> 1) * 2) + (j & 1);
                     else
-                        cpu_dat >>= 16;
+                        j = MIN(j, last);
+                }
+                s3_visionx68_video_engine_fetch(s3, idf, j, px[t]);
+            }
+            for (int i = 0; i < 3; i++) {
+                int sum = 0;
 
-                    count--;
-                } else
-                    s3->videoengine.cx++;
+                for (int t = 0; t < taps; t++)
+                    sum += w[t] * px[t][i];
+                c[i] = (sum + 4) >> 3;
             }
 
-            if (s3->videoengine.sx < 0) {
-                s3->videoengine.sx_scale     = (double) (s3->videoengine.k1 - 2);
-                s3->videoengine.sx_scale_dec = (s3->videoengine.sx_scale / (double) (s3->videoengine.len - s3->videoengine.start - 2));
+            if (idf == 4) {
+                if (csc) {
+                    int rgb[3];
 
-                if (s3->videoengine.sx_scale_dec >= 0.5)
-                    s3->videoengine.sx_scale++;
-
-                s3->videoengine.cx = 0.0;
-                s3->videoengine.dx = 0.0;
-
-                if (s3->bpp == 0) {
-                    s3->videoengine.dest = s3->videoengine.dest_base + (s3->width * x_mul);
-                    s3->videoengine.src  = s3->videoengine.src_base + (s3->width * x_mul);
-                } else if (s3->bpp == 1) {
-                    s3->videoengine.dest = (s3->videoengine.dest_base >> 1) + (s3->width * x_mul);
-                    s3->videoengine.src  = (s3->videoengine.src_base >> 1) + (s3->width * x_mul);
-                } else {
-                    s3->videoengine.dest = (s3->videoengine.dest_base >> 2) + (s3->width * x_mul);
-                    s3->videoengine.src  = (s3->videoengine.src_base >> 2) + (s3->width * x_mul);
-                }
-
-                if (s3->videoengine.input >= 1) {
-                    s3->videoengine.busy = 0;
-                    return;
-                }
-            }
+                    s3_visionx68_video_engine_csc(s3->videoengine.yuv, c, rgb);
+                    out = s3_visionx68_video_engine_pack(s3, odf, rgb, p);
+                } else /* 4:2:2 to 4:2:2: Y and the chroma byte of this pixel's half of the pair (not measured). */
+                    out = c[0] | (c[(p & 1) ? 2 : 1] << 8);
+            } else if (idf == odf) {
+                /* Dithering changes nothing here; the output table is taken to apply as for other inputs. */
+                out = 0;
+                for (int i = 0; i < 3; i++)
+                    out |= (c[i] >> (8 - s3_ve_width[odf][i])) << s3_ve_shift[odf][i];
+                if ((odf == 0) && (s3->videoengine.cntl & (1 << 28)))
+                    out = 10 + out - (((out * 20) + 124) >> 8);
+            } else
+                out = s3_visionx68_video_engine_pack(s3, odf, c, p);
         }
+
+        const uint32_t addr = s3->videoengine.dest_base + (p * step);
+
+        for (int b = 0; b < bytes; b++)
+            svga->vram[(addr + b) & s3->vram_mask] = out >> (8 * b);
+        svga->changedvram[(addr & s3->vram_mask) >> 12] = svga->monitor->mon_changeframecount;
     }
+
+    s3->videoengine.dm_index = (s3->videoengine.dm_index + 1) & 7;
+    s3->videoengine.busy     = 0;
+}
+
+/* The 809Ch write. A line from display memory is drawn at once, one with the key mask on waits for one mask bit per
+   pixel from the start of the destination's 8 bytes, and one from the CPU (808Ch bit 30) waits for its source
+   pixels: 808Ch K1 of them for a stretch, K1 - K2 for a shrink. */
+static void
+s3_visionx68_video_engine_begin(s3_t *s3)
+{
+    int lead;
+    int k1 = (s3->videoengine.stretch_filt_const >> 16) & 0x7ff;
+    int k2 = s3->videoengine.stretch_filt_const & 0x7ff;
+
+    /* CPU data with both formats 0 is taken in the screen's depth, as the read of 8088h answers. */
+    if (s3->videoengine.host_data && s3->bpp && !(s3->videoengine.cntl & 0x00770000))
+        s3->videoengine.idf = s3->videoengine.odf = (s3->bpp == 1) ? 5 : 3;
+    lead = (s3->videoengine.dest_base & 7) / s3_ve_bytes[s3->videoengine.odf];
+
+    if (k1 & 0x400)
+        k1 -= 0x800;
+    if (k2 & 0x400)
+        k2 -= 0x800;
+
+    s3->videoengine.mask_count = 0;
+    s3->videoengine.mask_need  = (s3->videoengine.cntl & (1 << 26)) ? ((lead + (s3->videoengine.crop & 0xfff) + 31) >> 5) : 0;
+    s3->videoengine.host_count = 0;
+    s3->videoengine.host_need  = 0;
+    s3->videoengine.host_skip  = 0;
+    if (s3->videoengine.host_data) {
+        s3->videoengine.host_need = MAX(s3->videoengine.scale_down ? (k1 - k2) : k1, 0) * s3_ve_bytes[s3->videoengine.idf];
+        if (!s3_visionx68_video_engine_vertical(s3))
+            s3->videoengine.host_skip = s3->videoengine.src_base & 3;
+    }
+
+    s3->videoengine.line_pending = s3->videoengine.mask_need || s3->videoengine.host_need;
+    if (!s3->videoengine.line_pending && !s3->videoengine.host_data)
+        s3_visionx68_video_engine_line(s3);
+}
+
+/* A write to the data window: the key mask first, then the CPU's pixels. Along a line the pixels are packed, less
+   the bytes 8098h bits 1-0 tell to drop. Down a column each dword gives one pixel; S3's Windows 3.1 driver sends the
+   same pairs of 16-bit pixels for two columns and sets 8088h bit 27 (reserved in the data book) for the second, so
+   that bit is taken as the choice of the dword's upper half. */
+static void
+s3_visionx68_video_engine_data(s3_t *s3, uint32_t val)
+{
+    const int bytes = s3_ve_bytes[s3->videoengine.idf];
+    int       count = 4;
+
+    if (!s3->videoengine.line_pending)
+        return;
+
+    if (s3->videoengine.mask_count < s3->videoengine.mask_need) {
+        s3->videoengine.mask[s3->videoengine.mask_count++] = val;
+        if ((s3->videoengine.mask_count < s3->videoengine.mask_need) || s3->videoengine.host_need)
+            return;
+    } else {
+        if (s3_visionx68_video_engine_vertical(s3)) {
+            if ((bytes == 2) && (s3->videoengine.cntl & (1 << 27)))
+                val >>= 16;
+            count = bytes;
+        }
+        for (int b = 0; b < count; b++) {
+            if (s3->videoengine.host_skip)
+                s3->videoengine.host_skip--;
+            else if (s3->videoengine.host_count < (int) sizeof(s3->videoengine.host))
+                s3->videoengine.host[s3->videoengine.host_count++] = val >> (8 * b);
+        }
+        if (s3->videoengine.host_count < s3->videoengine.host_need)
+            return;
+    }
+
+    s3->videoengine.line_pending = 0;
+    s3_visionx68_video_engine_line(s3);
 }
 
 static void
@@ -9764,7 +10118,7 @@ s3_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_data, vo
     if ((s3->accel.cmd & 0x100) && (s3_cpu_src(s3) || (s3_cpu_dest(s3))) && (!cpu_input || (s3_enable_fifo(s3) == 0)))
         s3->force_busy = 1;
 
-    if (cpu_input && s3_accel_packed4(s3) &&
+    if (cpu_input && !s3_read_across(s3) && s3_accel_packed4(s3) &&
         ((((s3->accel.multifunc[0xa] & 0xc0) != 0x80) && !(s3->accel.cmd & 0x02)) ||
          (((s3->accel.frgd_mix & 0x60) == 0x40) && ((s3->accel.bkgd_mix & 0x60) == 0x40)))) {
         /* Expand up to eight nibbles for the byte-oriented drawing loops. */
@@ -11561,6 +11915,7 @@ s3_disable_handlers(s3_t *s3)
     s3->reset_state->bios_rom.mapping = s3->bios_rom.mapping;
 
     s3->reset_state->svga.timer       = s3->svga.timer;
+    svga_save_attached(&s3->reset_state->svga, &s3->svga);
 
     memset(s3->svga.vram, 0x00, s3->svga.vram_max + 8);
     memset(s3->svga.changedvram, 0x00, (s3->svga.vram_max >> 12) + 1);
@@ -11614,12 +11969,8 @@ pc98_s3_readb(uint32_t addr, void *priv)
 {
     s3_t *s3 = priv;
     unsigned off = addr & 0xfff;
-    if (s3->card_type == S3_PC9801_85) {
-        if (off == 2)
-            return s3->pc98_wab.io_enable;
-        if (!s3->pc98_wab.io_enable)
-            return 0xff;
-    }
+    if (s3->card_type == S3_PC9801_85 && !s3->pc98_wab.io_enable)
+        return 0xff;
     if (off >= 0x1b0 && off <= 0x1df)
         return s3_in(off + 0x200, priv);
     uint16_t port = pc98_accel_port(off);
@@ -11633,6 +11984,7 @@ pc98_s3_writeb(uint32_t addr, uint8_t val, void *priv)
     unsigned off = addr & 0xfff;
     if (s3->card_type == S3_PC9801_85) {
         if (off == 2) {
+            /* POS gates access but reads FFh even when enabled. */
             s3->pc98_wab.io_enable = val & 1;
             return;
         }
@@ -11659,7 +12011,7 @@ static uint16_t
 pc98_s3_readw(uint32_t addr, void *priv)
 {
     s3_t *s3 = priv;
-    if (s3->card_type == S3_PC9801_85 && !s3->pc98_wab.io_enable && (addr & 0xfff) != 2)
+    if (s3->card_type == S3_PC9801_85 && !s3->pc98_wab.io_enable)
         return 0xffff;
 
     if ((addr & 0xfff) == 0x2e0)
@@ -11690,7 +12042,7 @@ static uint32_t
 pc98_s3_readl(uint32_t addr, void *priv)
 {
     s3_t *s3 = priv;
-    if (s3->card_type == S3_PC9801_85 && !s3->pc98_wab.io_enable && (addr & 0xfff) != 2)
+    if (s3->card_type == S3_PC9801_85 && !s3->pc98_wab.io_enable)
         return 0xffffffff;
 
     if ((addr & 0xfff) == 0x2e0)
@@ -12387,6 +12739,9 @@ s3_init(const device_t *info)
             svga->ramdac    = device_add(&sc11483_ramdac_device);
             s3->ramdac_type = SC1148X;
             if (s3->card_type == S3_ORCHID_86C911) {
+                /* The board's monitor switches: its BIOS reads them in CR37 bits 5-6 and offers
+                   1280x960 with types 0 and 1 only. */
+                svga->crtc[0x37] = 1 | (4 << 5);
                 svga->clock_gen = device_add(&ch9204_device);
                 svga->getclock  = ch9204_getclock;
             } else {
@@ -12532,7 +12887,7 @@ s3_init(const device_t *info)
 
         case S3_PC9801_85:
             svga->decode_mask = vram_size - 1;
-            s3->id = s3->id_ext = 0x91;
+            s3->id = s3->id_ext = 0x90;
             svga->ramdac = device_add(&bt481_ramdac_device);
             s3->ramdac_type = BT481;
             bt481_ramdac_set_6_8(svga->ramdac, svga, 1);
@@ -12591,6 +12946,7 @@ s3_init(const device_t *info)
             svga->crtc[0x5a]  = 0x0a;
             svga->ramdac      = device_add(&bt485_ramdac_device);
             s3->ramdac_type   = BT48X;
+            svga->dac_hwcursor_draw = bt48x_hwcursor_draw;
             svga->clock_gen   = device_add(&ics9161_device);
             svga->getclock    = ics9161_getclock;
             s3->elsa_eeprom   = 1;
@@ -12608,6 +12964,7 @@ s3_init(const device_t *info)
             svga->crtc[0x5a]  = 0x0a;
             svga->ramdac      = device_add(&bt485_ramdac_device);
             s3->ramdac_type   = BT48X;
+            svga->dac_hwcursor_draw = bt48x_hwcursor_draw;
             svga->clock_gen   = device_add(&ics2494an_305_device);
             svga->getclock    = ics2494_getclock;
             break;
@@ -12932,6 +13289,15 @@ s3_init(const device_t *info)
         params.filename         = fn;
         snprintf(fn, sizeof(fn), "nmc93cxx_eeprom_%s_%d.nvr", info->internal_name, s3->eeprom_inst);
         s3->eeprom = device_add_inst_params(&nmc93cxx_device, s3->eeprom_inst, &params);
+    } else if (s3_mirage_eeprom(s3)) {
+        /* Blank: the BIOS then takes its default refresh rates. */
+        s3->eeprom_inst = device_get_instance();
+        memset(s3->eeprom_data, 0xff, sizeof(s3->eeprom_data));
+        params.type            = NMC_93C46_x16_64;
+        params.default_content = s3->eeprom_data;
+        params.filename        = fn;
+        snprintf(fn, sizeof(fn), "nmc93cxx_eeprom_%s_%d.nvr", info->internal_name, s3->eeprom_inst);
+        s3->eeprom = device_add_inst_params(&nmc93cxx_device, s3->eeprom_inst, &params);
     }
 
     s3->accel.multifunc[0xd] = 0xd000;
@@ -13042,6 +13408,8 @@ pc98_wab_b_in(uint16_t port, void *priv)
         return s3->pc98_wab.index;
     if (s3->pc98_wab.index == 0)
         return 0x20;
+    if (s3->pc98_wab.index == 2)
+        return 0xff;
     return s3->pc98_wab.index < sizeof(s3->pc98_wab.regs) ?
            s3->pc98_wab.regs[s3->pc98_wab.index] : 0xff;
 }
@@ -13057,8 +13425,7 @@ pc98_wab_b_out(uint16_t port, uint8_t val, void *priv)
     }
     switch (s3->pc98_wab.index) {
         case 1:
-        case 2:
-            s3->pc98_wab.regs[s3->pc98_wab.index] = val;
+            s3->pc98_wab.regs[1] = val;
             pc98_wab_b_update_window(s3);
             break;
         case 3:
@@ -13083,14 +13450,23 @@ pc98_wab_b_reset(void *priv)
     pc98_wab_b_select_output(s3, 0);
 }
 
+static void
+pc98_wab_b_init_registers(s3_t *s3)
+{
+    /* Use the PC-9801-85 IPL captures for the otherwise undefined MIX and PIX values. */
+    s3->accel.frgd_mix       = 0x02;
+    s3->accel.bkgd_mix       = 0x07;
+    s3->accel.multifunc[0xa] = 0x80;
+    s3->accel.advfunc_cntl   = 0x02;
+}
+
 static void *
 pc98_wab_b_init(const device_t *info)
 {
     s3_t *s3 = s3_init(info);
 
+    pc98_wab_b_init_registers(s3);
     s3_pc98_init_window(s3, &s3->pc98_wab.mapping);
-    /* Register 2 reads FFh in the board's DOS register capture. */
-    s3->pc98_wab.regs[2] = 0xff;
     io_sethandler(0xfa2, 2, pc98_wab_b_in, NULL, NULL, pc98_wab_b_out, NULL, NULL, s3);
     pc98_wab_b_select_output(s3, 0);
     *s3->reset_state = *s3;
@@ -15057,7 +15433,7 @@ static const device_config_t s3_vision968_pci_config[] = {
             },
             {
                 .name          = "miroVIDEO 40SV Ergo",
-                .internal_name = "mirovideo40sv_pcii",
+                .internal_name = "mirovideo40sv_pci",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 1,
                 .local         = S3_MIROVIDEO40SV_ERGO_968,

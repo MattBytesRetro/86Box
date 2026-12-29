@@ -34,6 +34,7 @@
 #include <86box/device.h>
 #include <86box/plat.h>
 #include <86box/thread.h>
+#include <86box/sound.h>
 #include <86box/video.h>
 #include <86box/i2c.h>
 #include <86box/vid_ddc.h>
@@ -41,6 +42,8 @@
 #include <86box/vid_svga.h>
 #include <86box/vid_svga_render.h>
 #include <86box/vid_video_input.h>
+#include <86box/vid_philips_tuner.h>
+#include <86box/vid_saa7110.h>
 #include <86box/vid_s3_scenic_mx2.h>
 
 #ifdef MIN
@@ -270,9 +273,7 @@ typedef struct virge_t {
     svga_t svga;
 
     uint8_t bank;
-    uint8_t ma_ext;
-    uint8_t override;
-    uint8_t mon_det;
+    uint8_t vse_3c3; /* Video Subsystem Enable, 3C3h bit 0 */
 
     uint8_t virge_id;
     uint8_t virge_id_high;
@@ -454,6 +455,8 @@ typedef struct virge_t {
     ATOMIC_INT   virge_busy;
     ATOMIC_UINT  irq_pending;
 
+    uint32_t mem_port[4]; /* MM8200, MM8204, MM8208 and MM820C */
+
     uint8_t subsys_stat;
     uint8_t subsys_cntl;
 
@@ -583,8 +586,13 @@ typedef struct virge_lpb_t {
         uint8_t  swap_hold;
     } r;
 
-    video_input_field_t input;
-    pc_timer_t timer;
+    video_input_field_t        input;
+    video_input_audio_reader_t audio_reader;
+    saa7110_t                  saa7110;
+    philips_tuner_t           *tuner;
+    int                        saa7110_width;
+    bool                       has_saa7110;
+    pc_timer_t                 timer;
 } virge_lpb_t;
 
 #define LPB_ENABLE      (1 << 0)
@@ -596,6 +604,7 @@ typedef struct virge_lpb_t {
 #define LPB_RESET       (1 << 4)
 #define LPB_SKIP_FRAMES (1 << 5)
 #define LPB_NO_SWAP     (1 << 6)
+#define LPB_NEW_HDECIM  (1 << 7)
 #define LPB_CPU_VSYNC   (1 << 11)
 #define LPB_CPU_HSYNC   (1 << 12)
 #define LPB_LOAD_BASE   (1 << 13)
@@ -767,29 +776,168 @@ s3_virge_serialport_ddc_read(virge_t *virge, uint8_t reg)
     return temp;
 }
 
+/* 3C3h bit 0 (VGA ENB) is a read/write VGA enable on the ViRGE and ViRGE/VX (DB019 and DB025 p. 16-4). On the
+   ViRGE/DX and GX it is ORed with MM8510 bit 0, and on the ViRGE/GX2 it is a write-only enable of the whole chip.
+   Neither is emulated, so the later chips are left always enabled. */
+static bool
+s3_virge_has_vse_3c3(const virge_t *virge)
+{
+    return (virge->chip == S3_VIRGE) || (virge->chip == S3_VIRGEVX);
+}
+
+static bool
+s3_virge_vga_enabled(const virge_t *virge)
+{
+    return !s3_virge_has_vse_3c3(virge) || virge->vse_3c3;
+}
+
+/* CR33 bits 1, 4 and 6 and CR35 bits 5-4 write-protect standard VGA registers (DB019 pp. 18-4 and 18-6, and the same
+   registers in the ViRGE/VX and ViRGE/GX2 books). It is not known of the Trio3D/2X, which is left without the locks. */
+static bool
+s3_virge_has_locks(const virge_t *virge)
+{
+    return virge->chip != S3_TRIO3D2X;
+}
+
+/* The bits of a CRTC register that CR35 bit 5 (LOCK HTMG) and bit 4 (LOCK VTMG) lock. */
+static uint8_t
+s3_virge_crtc_lock(const virge_t *virge, uint8_t reg)
+{
+    const uint8_t cr35 = virge->svga.crtc[0x35];
+
+    if (!s3_virge_has_locks(virge))
+        return 0x00;
+
+    if (cr35 & 0x20) {
+        /* CR1 has a lock of its own on the ViRGE/GX2 (CR35 bit 6), which is not emulated. */
+        if ((reg <= 0x05) && ((reg != 0x01) || (virge->chip < S3_VIRGEGX2)))
+            return 0xff;
+        if (reg == 0x17)
+            return 0x04;
+    }
+    if (cr35 & 0x10) {
+        switch (reg) {
+            case 0x06:
+            case 0x10:
+            case 0x15:
+            case 0x16:
+                return 0xff;
+            case 0x07:
+                return 0xad; /* Bits 7, 5, 3, 2 and 0 */
+            case 0x09:
+                return 0x20;
+            case 0x11:
+                return 0x0f;
+            default:
+                break;
+        }
+    }
+
+    return 0x00;
+}
+
+/* Display start address bits 16 and up. A non-zero CR69 overrides the older CR31 bits 5-4 and CR51 bits 1-0 fields,
+   and writing those does not change it. */
+static uint32_t
+s3_virge_ma_ext(const virge_t *virge)
+{
+    const svga_t *svga = &virge->svga;
+
+    if (svga->crtc[0x69] & 0x1f)
+        return svga->crtc[0x69] & 0x1f;
+
+    return ((svga->crtc[0x31] & 0x30) >> 4) | ((svga->crtc[0x51] & 0x03) << 2);
+}
+
+/* A non-zero CR6A selects the CPU bank and overrides the older CR35 bits 3-0 and
+   CR51 bits 3-2 fields. With CR6A at zero, the older fields are in effect.
+   CR31 bit 0 (CPUA BASE) at zero disables them all. The Trio3D/2X is not known to
+   have that enable, and is left without it. */
+static void
+s3_virge_update_bank(virge_t *virge, int chain4)
+{
+    svga_t *svga = &virge->svga;
+
+    virge->bank = 0;
+    if ((svga->crtc[0x31] & 0x01) || (virge->chip == S3_TRIO3D2X)) {
+        virge->bank = svga->crtc[0x6a] & 0x7f;
+        if (!virge->bank)
+            virge->bank = (svga->crtc[0x35] & 0x0f) | ((svga->crtc[0x51] & 0x0c) << 2);
+    }
+
+    if (chain4)
+        svga->write_bank = svga->read_bank = virge->bank << 16;
+    else
+        svga->write_bank = svga->read_bank = virge->bank << 14;
+}
+
+/* Decode the I/O ports as PCI COMMAND bit 0 and 3C3h select. With the VGA disabled, 3C3h stays decoded so that it
+   can be enabled again. The serial port is not a VGA port and has only its own enable. */
+static void
+s3_virge_update_io(virge_t *virge)
+{
+    const svga_t *svga = &virge->svga;
+
+    io_removehandler(0x03a0, 0x0040, s3_virge_in, NULL, NULL, s3_virge_out, NULL, NULL, virge);
+    io_removehandler(0x00e2, 0x0002, s3_virge_in, NULL, NULL, s3_virge_out, NULL, NULL, virge);
+    io_removehandler(0x00e8, 0x0002, s3_virge_in, NULL, NULL, s3_virge_out, NULL, NULL, virge);
+
+    if (!(virge->pci_regs[PCI_REG_COMMAND] & PCI_COMMAND_IO))
+        return;
+
+    if (s3_virge_vga_enabled(virge)) {
+        if (!(svga->miscout & 0x01))
+            io_sethandler(0x03a0, 0x0020, s3_virge_in, NULL, NULL, s3_virge_out, NULL, NULL, virge);
+        io_sethandler(0x03c0, 0x0020, s3_virge_in, NULL, NULL, s3_virge_out, NULL, NULL, virge);
+    } else
+        io_sethandler(0x03c3, 0x0001, s3_virge_in, NULL, NULL, s3_virge_out, NULL, NULL, virge);
+
+    if (!(svga->crtc[0x6f] & 0x04))
+        io_sethandler((svga->crtc[0x6f] & 0x02) ? 0x00e2 : 0x00e8, 0x0002, s3_virge_in, NULL, NULL, s3_virge_out, NULL, NULL, virge);
+}
+
 static void
 s3_virge_out(uint16_t addr, uint8_t val, void *priv)
 {
     virge_t *virge = (virge_t *) priv;
     svga_t  *svga  = &virge->svga;
     uint8_t  old;
+    uint8_t  lock;
     uint32_t cursoraddr;
 
     if (((addr & 0xfff0) == 0x3d0 || (addr & 0xfff0) == 0x3b0) && !(svga->miscout & 1))
         addr ^= 0x60;
 
     switch (addr) {
+        case 0x3c0:
+        case 0x3c1:
+            /* CR33 bit 6 (LOCK PLTW) locks the palette, AR00-AR0F. A locked write still toggles the flip-flop. */
+            if (s3_virge_has_locks(virge) && (svga->crtc[0x33] & 0x40) && svga->attrff && (svga->attraddr < 0x10)) {
+                svga->attrff ^= 1;
+                return;
+            }
+            break;
+
+        case 0x3c3:
+            if (s3_virge_has_vse_3c3(virge) && (virge->vse_3c3 != (val & 0x01))) {
+                virge->vse_3c3 = val & 0x01;
+                s3_virge_update_io(virge);
+                s3_virge_updatemapping(virge);
+            }
+            break;
+
         case 0x3c5:
+            /* SR09 up take writes only with SR08 = x6h. What a locked read returns is not known:
+               here it returns the register. Nor is it known of the Trio3D/2X, which is left without the lock. */
+            if ((svga->seqaddr >= 0x09) && ((svga->seqregs[0x08] & 0x0f) != 0x06) && (virge->chip != S3_TRIO3D2X))
+                return;
             if (svga->seqaddr >= 0x10) {
                 svga->seqregs[svga->seqaddr] = val;
                 svga_recalctimings(svga);
                 return;
             }
             if (svga->seqaddr == 4) { /*Chain-4 - update banking*/
-                if (val & 8)
-                    svga->write_bank = svga->read_bank = virge->bank << 16;
-                else
-                    svga->write_bank = svga->read_bank = virge->bank << 14;
+                s3_virge_update_bank(virge, val & 8);
             } else if (svga->seqaddr == 0x08) {
                 svga->seqregs[svga->seqaddr] = val & 0x0f;
                 return;
@@ -801,14 +949,35 @@ s3_virge_out(uint16_t addr, uint8_t val, void *priv)
             }
             break;
 
+        case 0x3c6 ... 0x3c9:
+            /* CR33 bit 4 (LOCK DACW) locks the RAMDAC. */
+            if (s3_virge_has_locks(virge) && (svga->crtc[0x33] & 0x10))
+                return;
+            break;
+
+        case 0x3cf:
+            /* svga_out() maps the VGA window from GR06 alone. Let CR31, CR53, CR58 and 3C3h have their say. */
+            if ((svga->gdcaddr & 0x0f) == 0x06) {
+                old = svga->gdcreg[6];
+                svga_out(addr, val, svga);
+                if ((old ^ val) & 0x0c)
+                    s3_virge_updatemapping(virge);
+                return;
+            }
+            break;
+
         case 0x3d4:
             svga->crtcreg = val;
             return;
         case 0x3d5:
             if ((svga->crtcreg < 7) && (svga->crtc[0x11] & 0x80))
                 return;
-            if ((svga->crtcreg == 7) && (svga->crtc[0x11] & 0x80))
-                val = (svga->crtc[7] & ~0x10) | (val & 0x10);
+            if ((svga->crtcreg == 7) && (svga->crtc[0x11] & 0x80)) {
+                /* CR33 bit 1 (DIS VDE) releases bits 1 and 6. */
+                const uint8_t writable = (s3_virge_has_locks(virge) && (svga->crtc[0x33] & 0x02)) ? 0x52 : 0x10;
+
+                val = (svga->crtc[7] & ~writable) | (val & writable);
+            }
             if ((svga->crtcreg >= 0x20) && (svga->crtcreg < 0x40) &&
                 (svga->crtcreg != 0x36) && (svga->crtcreg != 0x38) &&
                 (svga->crtcreg != 0x39) && ((svga->crtc[0x38] & 0xcc) != 0x48))
@@ -819,6 +988,8 @@ s3_virge_out(uint16_t addr, uint8_t val, void *priv)
                 return;
 
             old                       = svga->crtc[svga->crtcreg];
+            lock                      = s3_virge_crtc_lock(virge, svga->crtcreg);
+            val                       = (old & lock) | (val & ~lock);
             svga->crtc[svga->crtcreg] = val;
 
             switch (svga->crtcreg) {
@@ -829,7 +1000,8 @@ s3_virge_out(uint16_t addr, uint8_t val, void *priv)
                         old = val;
                     break;
                 case 0x31:
-                    virge->ma_ext = (virge->ma_ext & 0x1c) | ((val & 0x30) >> 4);
+                    /* Bit 0 enables the bank registers. */
+                    s3_virge_update_bank(virge, svga->chain4);
                     /* Bit 3 selects the enhanced (64k at A0000) window or the GR06-mapped one, see s3_out(). */
                     s3_virge_updatemapping(virge);
                     break;
@@ -837,36 +1009,10 @@ s3_virge_out(uint16_t addr, uint8_t val, void *priv)
                     s3_virge_update_irqs(virge);
                     break;
 
-                case 0x69:
-                    virge->ma_ext = val & 0x1f;
-                    break;
-
                 case 0x35:
-                    virge->bank = (virge->bank & 0x70) | (val & 0xf);
-                    if (svga->chain4)
-                        svga->write_bank = svga->read_bank = virge->bank << 16;
-                    else
-                        svga->write_bank = svga->read_bank = virge->bank << 14;
-                    break;
                 case 0x51:
-                    virge->bank = (virge->bank & 0x4f) | ((val & 0xc) << 2);
-                    if (svga->chain4)
-                        svga->write_bank = svga->read_bank = virge->bank << 16;
-                    else
-                        svga->write_bank = svga->read_bank = virge->bank << 14;
-                    virge->ma_ext = (virge->ma_ext & ~0xc) | ((val & 3) << 2);
-                    break;
                 case 0x6a:
-                    virge->bank = val;
-                    if (svga->chain4)
-                        svga->write_bank = svga->read_bank = virge->bank << 16;
-                    else
-                        svga->write_bank = svga->read_bank = virge->bank << 14;
-                    break;
-
-                case 0x3a:
-                    if (val & 0x10)
-                        svga->gdcreg[5] |= 0x40; /*Horrible cheat*/
+                    s3_virge_update_bank(virge, svga->chain4);
                     break;
 
                 case 0x45:
@@ -985,7 +1131,7 @@ s3_virge_out(uint16_t addr, uint8_t val, void *priv)
                                            ((svga->crtc[8] & 0x60) >> 5);
                         /* The GX2 keeps the primary start in the CRTC registers (PSRC is not emulated). */
                         if (!s3_virge_streams_on(virge) || (virge->chip >= S3_VIRGEGX2))
-                            svga->memaddr_latch |= (virge->ma_ext << 16);
+                            svga->memaddr_latch |= (s3_virge_ma_ext(virge) << 16);
                     } else {
                         svga->fullchange = svga->monitor->mon_changeframecount;
                         svga_recalctimings(svga);
@@ -1024,17 +1170,19 @@ s3_virge_in(uint16_t addr, void *priv)
             break;
 
         case 0x3c2:
-            if (virge->override) {
-                ret = virge->mon_det;
-                virge->mon_det ^= 0x10;
-            } else {
-                if ((svga->vgapal[0].r + svga->vgapal[0].g + svga->vgapal[0].b) >= 0x4e)
-                    ret = 0;
-                else
-                    ret = 0x10;
-            }
+            if ((svga->vgapal[0].r + svga->vgapal[0].g + svga->vgapal[0].b) >= 0x4e)
+                ret = 0;
+            else
+                ret = 0x10;
             if (svga->vert_int)
                 ret |= 0x80;
+            break;
+
+        case 0x3c3:
+            if (s3_virge_has_vse_3c3(virge))
+                ret = virge->vse_3c3;
+            else
+                ret = svga_in(addr, svga);
             break;
 
         case 0x3c5:
@@ -1064,21 +1212,12 @@ s3_virge_in(uint16_t addr, void *priv)
                     ret = (((svga->crtc[0x38] & 0xcc) == 0x48) ||
                            ((svga->crtc[0x39] & 0xe0) == 0xa0)) ? virge->virge_id : 0xff; /*Chip ID*/
                     break; /*Chip ID*/
-                case 0x31:
-                    ret = (svga->crtc[0x31] & 0xcf) | ((virge->ma_ext & 3) << 4);
-                    break;
                 case 0x33:
                     ret = (svga->crtc[0x33] | 0x04);
-                    break;
-                case 0x35:
-                    ret = (svga->crtc[0x35] & 0xf0) | (virge->bank & 0xf);
                     break;
                 case 0x45:
                     virge->hwc_col_stack_pos = 0;
                     ret                      = svga->crtc[0x45];
-                    break;
-                case 0x51:
-                    ret = (svga->crtc[0x51] & 0xf0) | ((virge->bank >> 2) & 0xc) | ((virge->ma_ext >> 2) & 3);
                     break;
                 case 0x5c: /* General Output Port Register */
                     ret = svga->crtc[svga->crtcreg] & 0xa0;
@@ -1094,10 +1233,7 @@ s3_virge_in(uint16_t addr, void *priv)
                     }
                     break;
                 case 0x69:
-                    ret = virge->ma_ext;
-                    break;
-                case 0x6a:
-                    ret = virge->bank;
+                    ret = svga->crtc[0x69] & 0x1f;
                     break;
 
                 case 0xaa: /* DDC */
@@ -1119,6 +1255,16 @@ s3_virge_in(uint16_t addr, void *priv)
         case 0xe8:
         case 0xe9:
             ret = s3_virge_serialport_ddc_read(virge, virge->serialport);
+            break;
+
+        case 0x3da:
+            /* The STB BIOS gives up on waiting for vertical retrace after 65536 reads of this
+               port. That must take longer than one frame, or it skips the first half of its
+               monitor test and detects a monochrome one. 20 PCI clocks (0.6 us) is an estimate
+               from other PCI and AGP devices. */
+            if (virge->type == S3_STB_VELOCITY_3D)
+                cycles -= (int) (pci_timing * 20.0);
+            ret = svga_in(addr, svga);
             break;
 
         default:
@@ -1154,14 +1300,16 @@ s3_virge_recalctimings(svga_t *svga)
     }
 
     if (!svga->scrblank) {
-        if (svga->crtc[0x43] & 0x80)
-            /* TODO: In case of bug reports, disable 9-dots-wide character clocks in graphics modes. */
-                svga->dots_per_clock = ((svga->seqregs[1] & 1) ? 16 : 18);
-
         if ((svga->crtc[0x33] & 0x20) || s3_virge_streams_on(virge))
             /* In this mode, the dots per clock are always 8 or 16, never 9 or 18. */
                 svga->dots_per_clock = (svga->seqregs[1] & 8) ? 16 : 8;
+
+        /* CR43 bit 7 doubles the horizontal counts in every mode, on top of all that. */
+        if (svga->crtc[0x43] & 0x80)
+            svga->dots_per_clock <<= 1;
     }
+    if (svga->crtc[0x43] & 0x80)
+        svga->char_width <<= 1; /* the line's length in time */
 
     svga->htotal = svga->crtc[0] + ((svga->crtc[0x5d] & 0x01) ? 0x100 : 0);
     /* +5 has been verified by Sergi to be correct - +6 must have been an off by one error. */
@@ -1285,7 +1433,7 @@ s3_virge_recalctimings(svga_t *svga)
            secondary stream over a VGA background (CR67 bits 3-2 = 01b up to the DX) is not emulated here. */
         svga->overlay.ena = 0;
 
-        svga->memaddr_latch |= (virge->ma_ext << 16);
+        svga->memaddr_latch |= (s3_virge_ma_ext(virge) << 16);
         if (svga->crtc[0x51] & 0x30)
             svga->rowoffset |= (svga->crtc[0x51] & 0x30) << 4;
         else if (svga->crtc[0x43] & 0x04)
@@ -1293,8 +1441,9 @@ s3_virge_recalctimings(svga_t *svga)
         if (!svga->rowoffset)
             svga->rowoffset = 0x100;
 
-        svga->lowres = !((svga->gdcreg[5] & 0x40) && (svga->crtc[0x3a] & 0x10));
-        if ((svga->gdcreg[5] & 0x40) && (svga->crtc[0x3a] & 0x10)) {
+        /* CR3A bit 4 alone selects the 8, 16 and 24 bpp modes, whatever GR05 bit 6 says, as on the Trio64V+. */
+        svga->lowres = !(svga->crtc[0x3a] & 0x10);
+        if (svga->crtc[0x3a] & 0x10) {
             //pclog("BPP=%d, hdisp=%d, cr67=%02x, cr5d=%02x, cr1=%02x, cr43 bit 7=%02x, sr15=%02x, sr18=%02x, cr17 bit 2=%02x, sr1=%02x, srb=%02x, cr33=%02x, freq=%lf.\n", svga->bpp, svga->hdisp, svga->crtc[0x67], svga->crtc[0x5d], svga->crtc[1], svga->crtc[0x43] & 0x80, svga->seqregs[0x15], svga->seqregs[0x18], svga->crtc[0x17] & 0x04, svga->seqregs[1], svga->seqregs[0x0b], svga->crtc[0x33], virge->clock.freq);
             switch (svga->bpp) {
                 case 8:
@@ -1373,7 +1522,7 @@ s3_virge_recalctimings(svga_t *svga)
             svga->overlay.x = virge->streams.sec_x - virge->streams.org_x;
             svga->overlay.y = virge->streams.sec_y - virge->streams.org_y;
         } else {
-            svga->memaddr_latch |= (virge->ma_ext << 16);
+            svga->memaddr_latch |= (s3_virge_ma_ext(virge) << 16);
             if (svga->crtc[0x51] & 0x30)
                 svga->rowoffset |= (svga->crtc[0x51] & 0x30) << 4;
             else if (svga->crtc[0x43] & 0x04)
@@ -1484,11 +1633,19 @@ s3_virge_recalctimings(svga_t *svga)
         svga->render = svga_render_2bpp_s3_highres;
 }
 
+static bool
+s3_virge_regions_overlap(uint32_t base1, uint32_t size1, uint32_t base2, uint32_t size2)
+{
+    return size1 && size2 && (base1 < (base2 + size2)) && (base2 < (base1 + size1));
+}
+
 static void
 s3_virge_updatemapping(virge_t *virge)
 {
-    svga_t *svga = &virge->svga;
-    xga_t *xga   = (xga_t *) svga->xga;
+    svga_t  *svga     = &virge->svga;
+    xga_t   *xga      = (xga_t *) svga->xga;
+    uint32_t vga_base = 0; /* The VGA window as mapped below, size 0 with the VGA disabled */
+    uint32_t vga_size = 0;
 
     if (!(virge->pci_regs[PCI_REG_COMMAND] & PCI_COMMAND_MEM)) {
         mem_mapping_disable(&svga->mapping);
@@ -1499,47 +1656,50 @@ s3_virge_updatemapping(virge_t *virge)
     }
 
     /*Banked framebuffer*/
-    if (svga->crtc[0x31] & 0x08) /*Enhanced mode mappings*/
-    {
-        /* Enhanced mode forces 64kb at 0xa0000*/
-        mem_mapping_set_addr(&svga->mapping, 0xa0000, 0x10000);
-        svga->banked_mask = 0xffff;
-        if (xga_active && (svga->xga != NULL)) {
+    if (!s3_virge_vga_enabled(virge))
+        mem_mapping_disable(&svga->mapping);
+    else {
+        if (svga->crtc[0x31] & 0x08) { /*Enhanced mode forces 64kb at 0xa0000*/
+            vga_base = 0xa0000;
+            vga_size = 0x10000;
+        } else
+            switch (svga->gdcreg[6] & 0xc) { /*VGA mapping*/
+                case 0x0: /*128k at A0000*/
+                    vga_base = 0xa0000;
+                    vga_size = 0x20000;
+                    break;
+                case 0x4: /*64k at A0000*/
+                    vga_base = 0xa0000;
+                    vga_size = 0x10000;
+                    break;
+                case 0x8: /*32k at B0000*/
+                    vga_base = 0xb0000;
+                    vga_size = 0x08000;
+                    break;
+                case 0xC: /*32k at B8000*/
+                    vga_base = 0xb8000;
+                    vga_size = 0x08000;
+                    break;
+
+                default:
+                    break;
+            }
+
+        mem_mapping_set_addr(&svga->mapping, vga_base, vga_size);
+        svga->banked_mask = (vga_size == 0x08000) ? 0x7fff : 0xffff;
+        if ((vga_size == 0x10000) && xga_active && (svga->xga != NULL)) {
             xga->on = 0;
             mem_mapping_set_handler(&svga->mapping, svga->read, svga->readw, svga->readl, svga->write, svga->writew, svga->writel);
         }
-    } else
-        switch (svga->gdcreg[6] & 0xc) { /*VGA mapping*/
-            case 0x0: /*128k at A0000*/
-                mem_mapping_set_addr(&svga->mapping, 0xa0000, 0x20000);
-                svga->banked_mask = 0xffff;
-                break;
-            case 0x4: /*64k at A0000*/
-                mem_mapping_set_addr(&svga->mapping, 0xa0000, 0x10000);
-                svga->banked_mask = 0xffff;
-                if (xga_active && (svga->xga != NULL)) {
-                    xga->on = 0;
-                    mem_mapping_set_handler(&svga->mapping, svga->read, svga->readw, svga->readl, svga->write, svga->writew, svga->writel);
-                }
-                break;
-            case 0x8: /*32k at B0000*/
-                mem_mapping_set_addr(&svga->mapping, 0xb0000, 0x08000);
-                svga->banked_mask = 0x7fff;
-                break;
-            case 0xC: /*32k at B8000*/
-                mem_mapping_set_addr(&svga->mapping, 0xb8000, 0x08000);
-                svga->banked_mask = 0x7fff;
-                break;
-
-            default:
-                break;
-        }
+    }
 
     virge->linear_base = (svga->crtc[0x5a] << 16) | (svga->crtc[0x59] << 24);
 
     if ((svga->crtc[0x58] & 0x10) || (virge->advfunc_cntl & 0x10)) { /*Linear framebuffer*/
         /*Linear framebuffer*/
-        mem_mapping_disable(&svga->mapping);
+        /* It takes A0000h-AFFFFh from the VGA (DB019 p. 18-20), but leaves a window at B0000h or B8000h. */
+        if (s3_virge_regions_overlap(vga_base, vga_size, 0xa0000, 0x10000))
+            mem_mapping_disable(&svga->mapping);
 
         switch (svga->crtc[0x58] & 7) {
             case 0: /*64k*/
@@ -1565,9 +1725,11 @@ s3_virge_updatemapping(virge_t *virge)
         //pclog("CR58 & 7=%x, base=%08x.\n", svga->crtc[0x58] & 7, virge->linear_base);
         if ((virge->linear_base == 0xa0000) || (virge->linear_size == 0x10000)) {
             mem_mapping_disable(&virge->linear_mapping);
-            if (!(svga->crtc[0x53] & 0x10)) {
+            if (!(svga->crtc[0x53] & 0x10) && s3_virge_vga_enabled(virge)) {
                 mem_mapping_set_addr(&svga->mapping, 0xa0000, 0x10000);
                 svga->banked_mask = 0xffff;
+                vga_base          = 0xa0000;
+                vga_size          = 0x10000;
             }
         } else {
             if (virge->linear_base)
@@ -1582,11 +1744,13 @@ s3_virge_updatemapping(virge_t *virge)
     }
 
     if ((svga->crtc[0x53] & 0x10) || (virge->advfunc_cntl & 0x20)) { /*Old MMIO*/
-        mem_mapping_disable(&svga->mapping);
-        if (svga->crtc[0x53] & 0x20)
-            mem_mapping_set_addr(&virge->mmio_mapping, 0xb8000, 0x8000);
-        else
-            mem_mapping_set_addr(&virge->mmio_mapping, 0xa0000, 0x10000);
+        /* It takes A0000h-AFFFFh from the VGA, or B8000h-BFFFFh with CR53 bit 5 (DB019 15.1.1). */
+        const uint32_t mmio_base = (svga->crtc[0x53] & 0x20) ? 0xb8000 : 0xa0000;
+        const uint32_t mmio_size = (svga->crtc[0x53] & 0x20) ? 0x08000 : 0x10000;
+
+        if (s3_virge_regions_overlap(vga_base, vga_size, mmio_base, mmio_size))
+            mem_mapping_disable(&svga->mapping);
+        mem_mapping_set_addr(&virge->mmio_mapping, mmio_base, mmio_size);
     } else
         mem_mapping_disable(&virge->mmio_mapping);
 
@@ -1817,7 +1981,9 @@ s3_virge_lpb_source_changed(void *priv, bool active, bool pal)
     virge_t *virge = priv;
 
     video_input_field_reset(&virge->lpb->input);
-    if (active)
+    virge->lpb->saa7110.signal = false;
+    virge->lpb->saa7110.snow   = false;
+    if (active || virge->lpb->tuner)
         timer_on_auto(&virge->lpb->timer, video_input_field_period(pal));
     else
         timer_disable(&virge->lpb->timer);
@@ -1847,9 +2013,44 @@ s3_virge_lpb_take_frame(virge_t *virge, int unit, int lines, int linelen,
             if ((lpb->r.vmask >> (l & 31)) & 1)
                 continue; /* the line mask counts from VSYNC */
 
-            for (int b = 0; (b < width) && ((hoff + b) < linelen); b++) {
-                if (!((lpb->r.hmask >> ((b / unit) & 31)) & 1))
-                    s3_virge_lpb_store(virge, line[hoff + b]);
+            if ((lpb->r.mode & LPB_NEW_HDECIM) &&
+                ((LPB_MODE(virge) == LPB_MODE_V8) || (LPB_MODE(virge) == LPB_MODE_V16))) {
+                /* Trio64V2/ViRGE/DX MMFF00 bit 7 = 1: each bit of MMFF2C masks
+                   one YU or YV luma pixel (1 drops Y, 0 keeps Y paired with U/V). */
+                uint8_t last_u = ((hoff >= 2) && (hoff & 2)) ? line[hoff - 1] : 0x80;
+                uint8_t last_v = 0x80;
+                uint8_t pair_v = 0x80;
+                bool    have_v = false;
+                int     out_p  = 0;
+
+                for (int p = 0; ((p * 2 + 1) < width) && ((hoff + p * 2 + 1) < linelen); p++) {
+                    const int     idx  = hoff + p * 2;
+                    const bool    is_v = (idx & 2) != 0;
+                    const uint8_t y    = line[idx];
+                    const uint8_t c    = line[idx + 1];
+
+                    if (is_v)
+                        last_v = c;
+                    else
+                        last_u = c;
+
+                    if (!((lpb->r.hmask >> (p & 31)) & 1)) {
+                        s3_virge_lpb_store(virge, y);
+                        if (out_p & 1)
+                            s3_virge_lpb_store(virge, have_v ? pair_v : last_v);
+                        else {
+                            s3_virge_lpb_store(virge, last_u);
+                            have_v = is_v;
+                            pair_v = c;
+                        }
+                        out_p++;
+                    }
+                }
+            } else {
+                for (int b = 0; (b < width) && ((hoff + b) < linelen); b++) {
+                    if (!((lpb->r.hmask >> ((b / unit) & 31)) & 1))
+                        s3_virge_lpb_store(virge, line[hoff + b]);
+                }
             }
             written++;
             s3_virge_lpb_hsync(virge);
@@ -1870,14 +2071,71 @@ s3_virge_lpb_input_line(void *src, int line, uint8_t *buf)
     return video_input_field_yuyv_line(&lpb->input, line, buf, lpb->input.frame.width);
 }
 
+static int
+s3_virge_lpb_saa7110_line(void *src, int line, uint8_t *buf)
+{
+    virge_lpb_t *lpb = (virge_lpb_t *) src;
+
+    saa7110_render_line(&lpb->saa7110, &lpb->input, line, (unsigned) lpb->saa7110_width, true, buf);
+    return 1;
+}
+
+#define S3_VIRGE_AUDIO_CHUNK 1024
+
+static void
+s3_virge_lpb_audio(int16_t *buffer, int frames, int rate, void *priv)
+{
+    virge_t     *virge = (virge_t *) priv;
+    virge_lpb_t *lpb   = virge->lpb;
+    int16_t      in[S3_VIRGE_AUDIO_CHUNK * 2];
+
+    if (!lpb || !lpb->input.consumer || frames <= 0 || rate <= 0)
+        return;
+    for (int done = 0; done < frames;) {
+        const int     n    = (frames - done) > S3_VIRGE_AUDIO_CHUNK ? S3_VIRGE_AUDIO_CHUNK : (frames - done);
+        const int64_t lead = sound_in_line_lead_us() + ((int64_t) done * 1000000) / rate;
+        const size_t  got  = video_input_consumer_audio_read(lpb->input.consumer, &lpb->audio_reader, in,
+                                                             (size_t) n, (uint32_t) rate, lead);
+        if (!got)
+            return;
+        for (int i = 0; i < n * 2; i++) {
+            const int32_t s = buffer[done * 2 + i] + in[i];
+
+            buffer[done * 2 + i] = (int16_t) (s > 32767 ? 32767 : s < -32768 ? -32768 : s);
+        }
+        done += n;
+    }
+}
+
 static void
 s3_virge_lpb_timer(void *priv)
 {
     virge_t     *virge = (virge_t *) priv;
     virge_lpb_t *lpb   = virge->lpb;
+    const bool   pal   = video_input_is_50hz();
 
-    timer_on_auto(&lpb->timer, video_input_field_period(video_input_is_50hz()));
-    if (!video_input_field_next(&lpb->input))
+    timer_on_auto(&lpb->timer, video_input_field_period(pal));
+    const bool rf     = lpb->tuner && saa7110_rf_selected(&lpb->saa7110);
+    const bool source = lpb->tuner ? philips_tuner_select(lpb->tuner, rf) : true;
+    const bool signal = video_input_field_next(&lpb->input) && source;
+    if (lpb->has_saa7110) {
+        int  width = 0;
+        bool emit  = saa7110_field(&lpb->saa7110, signal, pal, &width);
+        if (!emit && rf && !signal)
+            emit = saa7110_snow_field(&lpb->saa7110, pal, &width);
+        if (!emit || !width)
+            return;
+        lpb->saa7110_width = width;
+        if (!(lpb->r.mode & LPB_ENABLE) || ((LPB_MODE(virge) != LPB_MODE_V8) && (LPB_MODE(virge) != LPB_MODE_V16)))
+            return;
+        const int lines = lpb->saa7110.snow
+                              ? (int) ((pal ? VIDEO_INPUT_PAL_HEIGHT : VIDEO_INPUT_NTSC_HEIGHT) / 2u)
+                              : (int) (lpb->input.frame.height / 2u);
+        s3_virge_lpb_take_frame(virge, (LPB_MODE(virge) == LPB_MODE_V16) ? 2 : 1, lines,
+                                width * 2, s3_virge_lpb_saa7110_line, lpb);
+        return;
+    }
+    if (!signal)
         return;
 
     if (!(lpb->r.mode & LPB_ENABLE) || ((LPB_MODE(virge) != LPB_MODE_V8) && (LPB_MODE(virge) != LPB_MODE_V16)))
@@ -2028,6 +2286,29 @@ s3_virge_writel_linear(uint32_t addr, uint32_t val, void *priv)
     svga_writel_linear(addr, val, priv);
 }
 
+/* The memory port controller registers: FIFO control, MIU control and the two timeout registers (DB019 and DB025
+   section 21). They are stored and read back only, the memory arbitration they control is not emulated. The ViRGE/DX
+   and GX keep them (booklet section 4), the ViRGE/GX2 and MX books don't have them. */
+static bool
+s3_virge_has_mem_port(const virge_t *virge)
+{
+    return virge->chip < S3_VIRGEGX2;
+}
+
+static void
+s3_virge_mem_port_write(virge_t *virge, uint32_t addr, uint32_t val, uint32_t mask)
+{
+    uint32_t *reg = &virge->mem_port[(addr >> 2) & 3];
+
+    if (!s3_virge_has_mem_port(virge))
+        return;
+
+    /* ViRGE/DX & GX: MM8204 bit 31 starts an SGRAM mode programming cycle and clears itself after it. */
+    if ((virge->chip == S3_VIRGEDX) && (reg == &virge->mem_port[1]))
+        val &= 0x7fffffff;
+    *reg = (*reg & ~mask) | (val & mask);
+}
+
 static uint8_t
 s3_virge_mmio_read(uint32_t addr, void *priv)
 {
@@ -2038,6 +2319,11 @@ s3_virge_mmio_read(uint32_t addr, void *priv)
     cycles -= video_timing_get(&virge->svga.timing)->read_b;
 
     switch (addr & 0xffff) {
+        case 0x8200 ... 0x820f:
+            if (!s3_virge_has_mem_port(virge))
+                break;
+            return virge->mem_port[(addr >> 2) & 3] >> ((addr & 3) << 3);
+
         case 0x8504:
             if (!virge->virge_busy)
                 wake_fifo_thread(virge);
@@ -2195,6 +2481,11 @@ s3_virge_mmio_read_l(uint32_t addr, void *priv)
             break;
         case 0x81fc:
             ret = virge->streams.sec_size;
+            break;
+
+        case 0x8200 ... 0x820f:
+            if (s3_virge_has_mem_port(virge))
+                ret = virge->mem_port[(addr >> 2) & 3];
             break;
 
         case 0x8504:
@@ -2858,6 +3149,14 @@ s3_virge_mmio_write(uint32_t addr, uint8_t val, void *priv)
                 s3_virge_out(addr & 0x3ff, val, priv);
                 break;
 
+            case 0x8200 ... 0x820f:
+                {
+                    const int sh = (addr & 3) << 3;
+
+                    s3_virge_mem_port_write(virge, addr, (uint32_t) val << sh, 0xffu << sh);
+                }
+                break;
+
             case 0xff20:
                 s3_virge_serialport_ddc_write(virge, &virge->serialport, val);
                 break;
@@ -3053,6 +3352,10 @@ s3_virge_mmio_write_l(uint32_t addr, uint32_t val, void *priv)
                 virge->streams.sec_h    = val & 0x7ff;
                 svga_recalctimings(svga);
                 svga->fullchange = svga->monitor->mon_changeframecount;
+                break;
+
+            case 0x8200 ... 0x820f:
+                s3_virge_mem_port_write(virge, addr, val, 0xffffffff);
                 break;
 
             case 0x8504:
@@ -4408,8 +4711,8 @@ s3_virge_bitblt(virge_t *virge, int count, uint32_t cpu_dat)
             /* Every part of a polygon starts at Y START, unlike the books say (measured on a ViRGE/VX). */
             virge->s3d.dest_y = virge->s3d.pystart;
             while (virge->s3d.h) {
-                int x    = virge->s3d.dest_l >> 20;
-                int xend = virge->s3d.dest_r >> 20;
+                int x    = (int32_t) virge->s3d.dest_l >> 20;
+                int xend = (int32_t) virge->s3d.dest_r >> 20;
                 int y    = virge->s3d.dest_y;
                 int xdir = (x < xend) ? 1 : -1;
 
@@ -4437,7 +4740,7 @@ s3_virge_bitblt(virge_t *virge, int count, uint32_t cpu_dat)
                         WRITE(dest_addr, out);
                     }
 
-                    x = (x + xdir) & 0x7ff;
+                    x += xdir;
                 }
 
                 virge->s3d.dest_l += virge->s3d.pldx;
@@ -7018,18 +7321,8 @@ s3_virge_pci_write(UNUSED(int func), int addr, UNUSED(int len), uint8_t val, voi
             return;
 
         case PCI_REG_COMMAND:
-            io_removehandler(0x03a0, 0x0040, s3_virge_in, NULL, NULL, s3_virge_out, NULL, NULL, virge);
-            if (val & PCI_COMMAND_IO) {
-                if (!(svga->miscout & 0x01))
-                    io_sethandler(0x03a0, 0x0020, s3_virge_in, NULL, NULL, s3_virge_out, NULL, NULL, virge);
-                io_sethandler(0x03c0, 0x0020, s3_virge_in, NULL, NULL, s3_virge_out, NULL, NULL, virge);
-                if (!(svga->crtc[0x6f] & 0x04))
-                    io_sethandler((svga->crtc[0x6f] & 0x02) ? 0x00e2 : 0x00e8, 0x0002, s3_virge_in, NULL, NULL, s3_virge_out, NULL, NULL, virge);
-            } else {
-                io_removehandler(0x00e2, 0x0002, s3_virge_in, NULL, NULL, s3_virge_out, NULL, NULL, virge);
-                io_removehandler(0x00e8, 0x0002, s3_virge_in, NULL, NULL, s3_virge_out, NULL, NULL, virge);
-            }
             virge->pci_regs[PCI_REG_COMMAND] = val & 0x27;
+            s3_virge_update_io(virge);
             s3_virge_updatemapping(virge);
             return;
         case 0x07:
@@ -7098,6 +7391,20 @@ s3_virge_pci_write(UNUSED(int func), int addr, UNUSED(int len), uint8_t val, voi
     }
 }
 
+/* Power-on values (DB019 pp. 21-2 to 21-5). DB025 has the same, but gives MM8204 as undefined. */
+static void
+s3_virge_mem_port_reset(virge_t *virge)
+{
+    virge->mem_port[0] = 0x00010400;
+    virge->mem_port[1] = 0x00000000;
+    virge->mem_port[2] = 0x00000808;
+    virge->mem_port[3] = 0x08080810;
+
+    /* ViRGE/DX & GX booklet p. 4-3: TRRD (bit 29) and the reserved bit 30 default to 1. */
+    if (virge->chip == S3_VIRGEDX)
+        virge->mem_port[1] = 0x60000000;
+}
+
 static void
 s3_virge_disable_handlers(virge_t *dev)
 {
@@ -7121,6 +7428,7 @@ s3_virge_disable_handlers(virge_t *dev)
     dev->reset_state->svga.timer_8514 = dev->svga.timer_8514;
     dev->reset_state->svga.timer_xga = dev->svga.timer_xga;
     dev->reset_state->irq_timer      = dev->irq_timer;
+    svga_save_attached(&dev->reset_state->svga, &dev->svga);
 }
 
 static void
@@ -7148,6 +7456,10 @@ s3_virge_reset(void *priv)
 
         /* the LPB registers back to their power-on values */
         memset(&dev->lpb->r, 0, sizeof(dev->lpb->r));
+        if (dev->lpb->has_saa7110)
+            saa7110_reset(&dev->lpb->saa7110);
+        if (dev->lpb->tuner)
+            philips_tuner_reset(dev->lpb->tuner);
         dev->mx2_inta = 0;
         if (dev->mx2)
             scenic_mx2_reset(dev->mx2);
@@ -7205,7 +7517,6 @@ s3_virge_init(const device_t *info)
                 bios_fn = ROM_DIAMOND_STEALTH3D_3000;
                 break;
             case S3_STB_VELOCITY_3D:
-                virge->override = 1;
                 bios_fn = ROM_STB_VELOCITY_3D;
                 break;
             case S3_ELSA_WINNER_2000AVI_3D:
@@ -7362,6 +7673,8 @@ s3_virge_init(const device_t *info)
             break;
     }
 
+    s3_virge_mem_port_reset(virge);
+
     virge->svga.vblank_start    = s3_virge_vblank_start;
     virge->svga.vert_int_update = s3_virge_vert_int_update;
 
@@ -7413,6 +7726,8 @@ s3_virge_init(const device_t *info)
 
     virge->svga.crtc[0x37] = 1 | (7 << 5);
     virge->svga.crtc[0x53] = 8;
+    /* 3C3h is 00h at power-on in the books. The card comes up enabled here, as the Trio64V+ in vid_s3.c does. */
+    virge->vse_3c3 = 1;
 
     if (bios_fn == NULL)
         pci_add_card(virge->is_agp ? PCI_ADD_AGP : PCI_ADD_VIDEO, s3_virge_pci_read, s3_virge_pci_write, virge, &virge->pci_slot);
@@ -7438,13 +7753,24 @@ s3_virge_init(const device_t *info)
     virge->lpb = calloc(1, sizeof(*virge->lpb));
     timer_add(&virge->lpb->timer, s3_virge_lpb_timer, virge, 0);
     const int digitizer = device_get_config_int("scenic_mx2_vpx");
-    if ((info->flags & DEVICE_VIDEO_IN) && digitizer == SCENIC_MX2_DIGITIZER_NONE)
+    if ((info->flags & DEVICE_VIDEO_IN) &&
+        (digitizer == SCENIC_MX2_DIGITIZER_NONE || digitizer == S3_VIDEO_INPUT_SAA7110_TUNER))
         virge->lpb->input.consumer = video_input_consumer_attach(s3_virge_lpb_source_changed, virge);
+    if ((info->flags & DEVICE_VIDEO_IN) && digitizer == S3_VIDEO_INPUT_SAA7110_TUNER) {
+        void *bus = i2c_gpio_get_bus(virge->i2c);
+        virge->lpb->has_saa7110 = true;
+        saa7110_init(&virge->lpb->saa7110);
+        saa7110_i2c_attach(bus, SAA7110_I2C_ADDR, &virge->lpb->saa7110);
+        /* S3 Live (RFMTUNER.INI): Alps TSBH1 tuner at C2h/C3h (7-bit 61h). */
+        virge->lpb->tuner = philips_tuner_init(bus, 0x61, PHILIPS_TUNER_ALPS_TSBH1,
+                                               virge->lpb->input.consumer, false);
+        sound_in_add_source(s3_virge_lpb_audio, virge);
+        timer_on_auto(&virge->lpb->timer, video_input_field_period(video_input_is_50hz()));
+    }
 
     for (const device_config_t *c = info->config; c && (c->type != CONFIG_END); c++) {
         if (!strcmp(c->name, "scenic_mx2")) {
-            const int mx2_irq = device_get_config_int("scenic_mx2");
-            if (mx2_irq) {
+            if (device_get_config_int("scenic_mx2") > 0) {
                 const scenic_mx2_host_t host = {
                     .priv        = virge,
                     .set_pci_irq = s3_virge_mx2_set_irq,
@@ -7452,7 +7778,8 @@ s3_virge_init(const device_t *info)
                     .i2c_bus     = i2c_gpio_get_bus(virge->i2c),
                     .video_in    = s3_virge_mx2_video_in
                 };
-                virge->mx2 = scenic_mx2_init(&host, mx2_irq, digitizer);
+                /* PCI shares INTA with the video card. */
+                virge->mx2 = scenic_mx2_init(&host, 0, digitizer);
             }
             break;
         }
@@ -7480,6 +7807,12 @@ s3_virge_close(void *priv)
     svga_close(&virge->svga);
 
     scenic_mx2_close(virge->mx2);
+    if (virge->lpb->tuner) {
+        sound_in_remove_source(s3_virge_lpb_audio, virge);
+        philips_tuner_close(virge->lpb->tuner);
+    }
+    if (virge->lpb->has_saa7110)
+        saa7110_i2c_detach(i2c_gpio_get_bus(virge->i2c), SAA7110_I2C_ADDR, &virge->lpb->saa7110);
     ddc_close(virge->ddc);
     i2c_gpio_close(virge->i2c);
 
@@ -7562,6 +7895,7 @@ s3_virge_force_redraw(void *priv)
     S3_VIRGE_VIDEO_INPUT_CONFIG( \
         { .description = "ITT VPX 3220A (Scenic/MX2)", .value = SCENIC_MX2_DIGITIZER_VPX }, \
         { .description = "Philips SAA7110 (Scenic/MX2)", .value = SCENIC_MX2_DIGITIZER_SAA7110 }, \
+        { .description = "Philips SAA7110 + TV tuner (S3 Live)", .value = S3_VIDEO_INPUT_SAA7110_TUNER }, \
         { .description = "" })
 
 static const device_config_t s3_virge_config[] = {
@@ -7615,22 +7949,12 @@ static const device_config_t s3_virge_config[] = {
     {
         .name           = "scenic_mx2",
         .description    = "S3 Scenic/MX2 MPEG decoder",
-        .type           = CONFIG_SELECTION,
+        .type           = CONFIG_BINARY,
         .default_string = NULL,
         .default_int    = 0,
         .file_filter    = NULL,
         .spinner        = { 0 },
-        .selection      = {
-            { .description = "None",   .value =  0 },
-            { .description = "IRQ 5",  .value =  5 },
-            { .description = "IRQ 7",  .value =  7 },
-            { .description = "IRQ 9",  .value =  9 },
-            { .description = "IRQ 10", .value = 10 },
-            { .description = "IRQ 11", .value = 11 },
-            { .description = "IRQ 12", .value = 12 },
-            { .description = "IRQ 15", .value = 15 },
-            { .description = ""                    }
-        },
+        .selection      = { { 0 } },
         .bios           = { { 0 } }
     },
     S3_VIRGE_MX2_VIDEO_INPUT_CONFIG,
@@ -7731,22 +8055,12 @@ static const device_config_t s3_virge_pci_config[] = {
     {
         .name           = "scenic_mx2",
         .description    = "S3 Scenic/MX2 MPEG decoder",
-        .type           = CONFIG_SELECTION,
+        .type           = CONFIG_BINARY,
         .default_string = NULL,
         .default_int    = 0,
         .file_filter    = NULL,
         .spinner        = { 0 },
-        .selection      = {
-            { .description = "None",   .value =  0 },
-            { .description = "IRQ 5",  .value =  5 },
-            { .description = "IRQ 7",  .value =  7 },
-            { .description = "IRQ 9",  .value =  9 },
-            { .description = "IRQ 10", .value = 10 },
-            { .description = "IRQ 11", .value = 11 },
-            { .description = "IRQ 12", .value = 12 },
-            { .description = "IRQ 15", .value = 15 },
-            { .description = ""                    }
-        },
+        .selection      = { { 0 } },
         .bios           = { { 0 } }
     },
     S3_VIRGE_MX2_VIDEO_INPUT_CONFIG,
@@ -7887,22 +8201,12 @@ static const device_config_t s3_virge_vx_pci_config[] = {
     {
         .name           = "scenic_mx2",
         .description    = "S3 Scenic/MX2 MPEG decoder",
-        .type           = CONFIG_SELECTION,
+        .type           = CONFIG_BINARY,
         .default_string = NULL,
         .default_int    = 0,
         .file_filter    = NULL,
         .spinner        = { 0 },
-        .selection      = {
-            { .description = "None",   .value =  0 },
-            { .description = "IRQ 5",  .value =  5 },
-            { .description = "IRQ 7",  .value =  7 },
-            { .description = "IRQ 9",  .value =  9 },
-            { .description = "IRQ 10", .value = 10 },
-            { .description = "IRQ 11", .value = 11 },
-            { .description = "IRQ 12", .value = 12 },
-            { .description = "IRQ 15", .value = 15 },
-            { .description = ""                    }
-        },
+        .selection      = { { 0 } },
         .bios           = { { 0 } }
     },
     S3_VIRGE_MX2_VIDEO_INPUT_CONFIG,
@@ -7993,22 +8297,12 @@ static const device_config_t s3_virge_dx_pci_config[] = {
     {
         .name           = "scenic_mx2",
         .description    = "S3 Scenic/MX2 MPEG decoder",
-        .type           = CONFIG_SELECTION,
+        .type           = CONFIG_BINARY,
         .default_string = NULL,
         .default_int    = 0,
         .file_filter    = NULL,
         .spinner        = { 0 },
-        .selection      = {
-            { .description = "None",   .value =  0 },
-            { .description = "IRQ 5",  .value =  5 },
-            { .description = "IRQ 7",  .value =  7 },
-            { .description = "IRQ 9",  .value =  9 },
-            { .description = "IRQ 10", .value = 10 },
-            { .description = "IRQ 11", .value = 11 },
-            { .description = "IRQ 12", .value = 12 },
-            { .description = "IRQ 15", .value = 15 },
-            { .description = ""                    }
-        },
+        .selection      = { { 0 } },
         .bios           = { { 0 } }
     },
     S3_VIRGE_MX2_VIDEO_INPUT_CONFIG,

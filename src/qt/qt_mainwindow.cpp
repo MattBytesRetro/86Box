@@ -529,7 +529,6 @@ MainWindow::MainWindow(QWidget *parent)
         if (softKeyboard)
             softKeyboard->syncMachine();
         ui_update_force_interpreter();
-        updateMouseStrings();
         num_label->setVisible(hasLockLeds());
         scroll_label->setVisible(machine_has_bus(machine, MACHINE_BUS_PS2_PORTS | MACHINE_BUS_AT_KBD));
         caps_label->setVisible(hasLockLeds());
@@ -552,6 +551,7 @@ MainWindow::MainWindow(QWidget *parent)
                     mouse_input_mode = 0;
             }
         }
+        updateMouseStrings();
 
         ui->menuInput_device->menuAction()->setVisible(tablet_type);
 
@@ -666,6 +666,9 @@ MainWindow::MainWindow(QWidget *parent)
                 ui->stackedWidget->setFixedSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
             resizableonce = true;
         }
+        /* Queued by the emulation thread before the switch to full screen. */
+        if (video_fullscreen)
+            return;
         if (!hide_status_bar) {
             statusBar()->hide();
             statusBar()->show();
@@ -2436,7 +2439,7 @@ MainWindow::showMessage_(int flags, const QString &header, const QString &messag
         *done = true;
     }
     if (cpu_thread_run == 0)
-        QApplication::exit(-1);
+        QApplication::exit((flags & MBX_FATAL) ? -1 : 0);
 }
 
 void
@@ -3621,6 +3624,7 @@ MainWindow::on_actionMouse_triggered()
 {
     mouse_input_mode         = 0;
     mouse_input_mode_initial = 0;
+    updateMouseStrings();
     config_save();
 }
 
@@ -3629,6 +3633,7 @@ MainWindow::on_actionTablet_triggered()
 {
     mouse_input_mode         = 1;
     mouse_input_mode_initial = 1;
+    updateMouseStrings();
     config_save();
 }
 
@@ -3637,6 +3642,7 @@ MainWindow::on_actionTablet_Crosshair_triggered()
 {
     mouse_input_mode         = 2;
     mouse_input_mode_initial = 2;
+    updateMouseStrings();
     config_save();
 }
 

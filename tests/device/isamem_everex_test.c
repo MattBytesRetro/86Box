@@ -1,4 +1,6 @@
 #include "../../src/device/isamem_everex.c"
+#include <86box/timer.h>
+#include <86box/nvr.h>
 
 #define CHECK(expr) do { \
     if (!(expr)) { \
@@ -30,7 +32,30 @@ device_get_config_int(const char *name)
 int device_get_config_hex16(const char *name) { CHECK(!strcmp(name, "base")); return cfg_base; }
 void *log_open(const char *name) { (void) name; return NULL; }
 void log_close(void *priv) { (void) priv; }
+void log_out(void *priv, const char *fmt, va_list ap) { (void) priv; (void) fmt; (void) ap; }
 void log_warning(void *priv, const char *fmt, ...) { (void) priv; (void) fmt; }
+void fatal(UNUSED(const char *fmt), ...) { abort(); }
+int device_get_instance(void) { return 1; }
+
+void *
+device_add_inst_params(const device_t *dev, int inst, void *params)
+{
+    CHECK(dev == &nmc93cxx_device && inst == device_get_instance());
+    CHECK(((nmc93cxx_eeprom_params_t *) params)->type == NMC_93C46_x16_64);
+    device_t child = *dev;
+    child.local = (uintptr_t) params;
+    return child.init(&child);
+}
+
+/* Keep the EEPROM in memory. Reading it requires no programming timer. */
+FILE *nvr_fopen(UNUSED(char *name), UNUSED(char *mode)) { return NULL; }
+void timer_on_auto(UNUSED(pc_timer_t *timer), UNUSED(double period)) { abort(); }
+
+void
+timer_add(UNUSED(pc_timer_t *timer), UNUSED(void (*callback)(void *)), UNUSED(void *priv), int start)
+{
+    CHECK(!start);
+}
 
 void
 io_sethandler(uint16_t base, uint16_t size,
@@ -66,12 +91,46 @@ static uint8_t test_inb(unsigned reg) { return io_read(installed_base + reg, io_
 static void test_outw(unsigned reg, uint16_t val) { test_outb(reg, val); test_outb(reg + 1, val >> 8); }
 static uint16_t test_inw(unsigned reg) { uint16_t lo = test_inb(reg); return lo | (test_inb(reg + 1) << 8); }
 
+static uint16_t
+read_eeprom_word(uint8_t address)
+{
+    /* Start bit, READ opcode and six address bits, with CS asserted. */
+    uint16_t command = 0x180 | address;
+    uint16_t word    = 0;
+
+    for (int i = 8; i >= 0; i--) {
+        uint8_t pins = 2 | (((command >> i) & 1) << 2);
+        test_outb(15, pins);
+        test_outb(15, pins | 1);
+    }
+    CHECK(!(test_inb(13) & 1));
+    for (int i = 0; i < 16; i++) {
+        test_outb(15, 2);
+        test_outb(15, 3);
+        word = (word << 1) | (test_inb(13) & 1);
+    }
+    test_outb(15, 0);
+    /* The setup utility receives the low byte first. */
+    return (word >> 8) | (word << 8);
+}
+
+static void
+close_ev178(everex_t *dev)
+{
+    nmc93cxx_device.close(dev->eeprom);
+    everex_close(dev);
+}
+
 int
 main(void)
 {
     everex_t *dev = everex_init(&ev178_device);
     CHECK(installed_base == 0x33a0 && installed_size == 16);
-    CHECK(test_inb(13) == 6 && test_inb(14) == 8);
+    CHECK((test_inb(13) & 0xfe) == 6 && test_inb(14) == 8);
+    CHECK(test_inb(13) & 1);
+    CHECK(read_eeprom_word(1) == 0x0906);
+    CHECK(read_eeprom_word(2) == 0);
+    CHECK(read_eeprom_word(0x3f) == 0x0178);
     CHECK(dev->conv.active && dev->ext.active);
 
     /* EMM's latch and auto-increment detection probe. */
@@ -128,24 +187,34 @@ main(void)
             found++;
     }
     CHECK(found == 128);
-    everex_close(dev);
+    close_ev178(dev);
+
+    cfg_conv = 0;
+    cfg_ext = 0;
+    cfg_size = 2048;
+    dev = everex_init(&ev178_device);
+    CHECK(dev->conv.active && dev->conv.addr == 0 && dev->conv.size == (640u << 10));
+    close_ev178(dev);
 
     cfg_base = 0x258;
-    cfg_conv = cfg_ext = 0;
+    cfg_conv = -1;
+    cfg_ext = 0;
     cfg_size = 16384;
     dev = everex_init(&ev178_device);
     CHECK(installed_base == 0x33a0 && dev->ram_size == (8192u << 10));
     /* With no linear memory EMM must skip, not enter, its base-fill loop. */
-    CHECK(test_inb(13) == 0 && ((test_inb(14) >> 1) * 8) > 40);
-    everex_close(dev);
+    CHECK(!dev->conv.active);
+    CHECK((test_inb(13) & 0xfe) == 0 && ((test_inb(14) >> 1) * 8) > 40);
+    CHECK(read_eeprom_word(2) == 3);
+    close_ev178(dev);
 
     cfg_size = 8192;
     cfg_ext_start = 15360;
     cfg_ext = 2048;
     dev = everex_init(&ev178_device);
     CHECK(dev->ext.size == (1024u << 10));
-    CHECK(test_inb(13) == 16 && test_inb(14) == 240);
-    everex_close(dev);
+    CHECK((test_inb(13) & 0xfe) == 16 && test_inb(14) == 240);
+    close_ev178(dev);
 
     cfg_size = 2048;
     cfg_ext = 0;
@@ -160,19 +229,62 @@ main(void)
     CHECK(!dev->set[0].win[0].active);
     everex_close(dev);
 
-    /* A 10 MB board can reserve whole 2 MB blocks before its EMS ports. */
-    cfg_size = 10240;
-    cfg_ext_start = 1024;
-    cfg_ext = 2304;
+    /* Scanning EMS must not write through to conventional backfill. */
+    cfg_size = 8192;
+    cfg_conv = 256;
     dev = everex_init(&ev158a_device);
-    CHECK(dev->nsets == 4 && dev->ems_page_offset == 128);
-    CHECK(dev->set[0].base == 0x258 && dev->set[3].base == 0x2b8);
-    ev158_out(0x258, 0x90, dev);
-    CHECK(dev->set[0].win[0].ptr == dev->ram + (2304u << 10));
-    ev158_out(0x268, 0x80, dev);
-    CHECK(dev->set[1].win[0].ptr == dev->ram + (4096u << 10));
+    CHECK(dev->conv.active && dev->conv.size == (384u << 10));
+    CHECK(dev->nsets == 4);
+    memset(dev->ram, 0x5a, dev->conv.size);
+    found = 0;
+    for (int s = 0; s < dev->nsets; s++) {
+        for (int page = 0; page < 128; page++) {
+            ev158_out(dev->set[s].base, 0x80 | page, dev);
+            ev_win_t *win = &dev->set[s].win[0];
+            if (win->active) {
+                CHECK(win->ptr == dev->ram + dev->conv.size + found * EV_PG);
+                ev_writeb(win->addr, 0xa5, win);
+                found++;
+            }
+        }
+    }
+    CHECK(found == 488);
+    for (uint32_t i = 0; i < dev->conv.size; i++)
+        CHECK(dev->ram[i] == 0x5a);
     everex_close(dev);
 
+    /* A partial linear page cannot also be mapped as EMS. */
+    cfg_size = 2048;
+    cfg_conv = -1;
+    cfg_ext_start = 1024;
+    cfg_ext = 1;
+    dev = everex_init(&ev158a_device);
+    ev158_out(0x258, 0x80, dev);
+    CHECK(dev->set[0].win[0].ptr == dev->ram + EV_PG);
+    everex_close(dev);
+
+    /* EMS starts immediately after all conventional and extended RAM. */
+    cfg_size = 10240;
+    cfg_ext = 2304;
+    dev = everex_init(&ev158a_device);
+    CHECK(dev->nsets == 4 && dev->ems_page_offset == 144);
+    CHECK(dev->set[0].base == 0x258 && dev->set[3].base == 0x2b8);
+    ev158_out(0x258, 0x80, dev);
+    CHECK(dev->set[0].win[0].ptr == dev->ram + (2304u << 10));
+    ev158_out(0x258, 0x90, dev);
+    CHECK(dev->set[0].win[0].ptr == dev->ram + (2560u << 10));
+    ev158_out(0x268, 0x80, dev);
+    CHECK(dev->set[1].win[0].ptr == dev->ram + (4352u << 10));
+    everex_close(dev);
+
+    cfg_conv = 256;
+    dev = everex_init(&ev158a_device);
+    CHECK(dev->nsets == 4 && dev->ems_page_offset == 168);
+    ev158_out(0x258, 0x80, dev);
+    CHECK(dev->set[0].win[0].ptr == dev->ram + (2688u << 10));
+    everex_close(dev);
+
+    cfg_conv = -1;
     cfg_ext = 8192;
     dev = everex_init(&ev158a_device);
     CHECK(dev->nsets == 1 && dev->ems_page_offset == 512);

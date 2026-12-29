@@ -96,9 +96,38 @@ device_init(void)
     memset(devices, 0x00, sizeof(devices));
 }
 
+/* Get the current internal name of a BIOS which has been renamed or removed. */
+static const char *
+device_migrate_bios_name(const device_t *dev, const char *bios)
+{
+    static const struct {
+        const char *dev;
+        const char *old;
+        const char *new;
+    } bios_migrations[] = {
+        { .dev = "ibmxt", .old = "ibm5160_1501512_6359116", .new = "ibm5160_1501512_5000027" },
+        { .dev = "ibmxt86", .old = "ibm5160_011086_alt", .new = "ibm5160_011086" },
+        { .dev = "403tg", .old = "403tg_d_mr", .new = "403tg_mr" }, /* set by the machine migration in 6.0 */
+        { .dev = "s3_86c911_isa", .old = "stealthvram_isa", .new = "stealthvram911_isa" },
+        { .dev = "s3_vision968_pci", .old = "mirovideo40sv_pcii", .new = "mirovideo40sv_pci" },
+        { 0 }
+    };
+
+    if ((dev->internal_name != NULL) && (bios != NULL)) {
+        for (int i = 0; bios_migrations[i].dev; i++) {
+            if (!strcmp(dev->internal_name, bios_migrations[i].dev) && !strcmp(bios, bios_migrations[i].old))
+                return bios_migrations[i].new;
+        }
+    }
+
+    return bios;
+}
+
 void
 device_video_config_migrate(const device_t *dev, const char *old_internal_name, int inst)
 {
+    old_internal_name = device_migrate_bios_name(dev, old_internal_name);
+
     /* Migrate the old section (new bios internal name = old gfxcard internal name) */
     const void *sec             = config_find_section(dev->name);
     const char *bios            = device_get_bios_name(dev, old_internal_name);
@@ -159,8 +188,8 @@ device_video_config_migrate(const device_t *dev, const char *old_internal_name, 
     }
 }
 
-void
-device_set_context(device_context_t *ctx, const device_t *dev, int inst)
+static void
+device_set_context_section(device_context_t *ctx, const device_t *dev, int inst)
 {
     static const struct {
         const char *old;
@@ -168,6 +197,7 @@ device_set_context(device_context_t *ctx, const device_t *dev, int inst)
     } section_migrations[] = {
         { .old = "Standard PS/2 Mouse", .new = "PS/2 Mouse" },
         { .old = "Microsoft RAMCard for IBM PC", .new = "Microsoft RAMCard" },
+        { .old = "AST SixPak 286 (memory)", .new = "AST SixPak 286" },
         { .old = "Western Digital WD1007V-SE1 (ESDI)", .new = "WD1007V-SE1 (ESDI)" },
         { .old = "WD1003 AT MFM/RLL Controller", .new = "WD1003-WAH (MFM/RLL)" },
         { .old = "ST-11R RLL Fixed Disk Adapter", .new = "ST-11R (RLL)" },
@@ -262,8 +292,10 @@ device_set_context(device_context_t *ctx, const device_t *dev, int inst)
         { .old = "Adaptec AHA-2940 Ultra", .new = "Adaptec AHA-2940 Ultra (AIC-7880)" },
         { .old = "Adaptec AHA-2944 Ultra Wide (differential)", .new = "Adaptec AHA-2944UW" },
         { .old = "Cirrus Logic GD5428 (MCA)", .new = "Cirrus Logic GD5428 (MCA) (US/EMEA)" },
-        { .old = "ATI Mach64GX ISA", .new = "ATI Graphics Pro Turbo (Mach64GX) ISA" },
-        { .old = "ATI Mach64GX VLB", .new = "ATI Graphics Pro Turbo (Mach64GX) VLB" },
+        { .old = "ATI Mach64GX ISA", .new = "ATI Mach64GX (Graphics Pro Turbo) ISA" },
+        { .old = "ATI Mach64GX VLB", .new = "ATI Mach64GX (Graphics Pro Turbo) VLB" },
+        { .old = "ATI Graphics Pro Turbo (Mach64GX) ISA", .new = "ATI Mach64GX (Graphics Pro Turbo) ISA" }, // pre-7.0
+        { .old = "ATI Graphics Pro Turbo (Mach64GX) VLB", .new = "ATI Mach64GX (Graphics Pro Turbo) VLB" }, // pre-7.0
         { .old = "ATI Rage Fury Pro AGP", .new = "ATI Rage 128 Pro (Fury Pro)" },
         { .old = "ATI Xpert 128 PCI", .new = "ATI Rage 128 (Xpert 128)" }, // pre-7.0
         { .old = "ATI Rage 128 (Xpert 128)", .new = "ATI Rage 128 GL PCI (Xpert 128)" },
@@ -277,6 +309,20 @@ device_set_context(device_context_t *ctx, const device_t *dev, int inst)
         { .old = "PC/AT XTIDE (Primary Only)", .new = "PC/AT XTIDE (primary only)" },
         { .old = "CMD PCI-0648 (Tertiary and Quaternary)", .new = "CMD PCI-0648 (tertiary and quaternary)" },
         { .old = "CMD PCI-0649 (Tertiary and Quaternary)", .new = "CMD PCI-0649 (tertiary and quaternary)" },
+        { .old = "NEC PC-9801-92 SCSI (WD33C93)", .new = "NEC PC-9801-92 SCSI (WD33C93B)" },
+        { .old = "Pro Audio Spectrum", .new = "Media Vision Pro Audio Spectrum" },
+        { .old = "Pro Audio Spectrum Plus", .new = "Media Vision Pro Audio Spectrum Plus" },
+        { .old = "Pro Audio Spectrum 16", .new = "Media Vision Pro Audio Spectrum 16" },
+        { .old = "Pro Audio Spectrum 16D", .new = "Media Vision Pro Audio Spectrum 16D" },
+        { .old = "MediaVision ThunderBoard", .new = "Media Vision Thunder Board" },
+        { .old = "PC/XT XTIDE", .new = "PC/XT XTIDE Rev 1" },
+        { .old = "ATI-18800", .new = "ATI VGA Wonder 16" },
+        { .old = "ATI-28800 (VGA Wonder XL24)", .new = "ATI 28800-6 (VGA Wonder XL24)" },
+        { .old = "ATI Mach8 (ATI Graphics Ultra) (ISA)", .new = "ATI Mach8 (ISA)" },
+        { .old = "Tseng Labs ET4000AX (ISA)", .new = "Tseng Labs ET4000AX" },
+        { .old = "Tseng Labs ET4000AX (MCA)", .new = "Tseng Labs ET4000AX" },
+        { .old = "Video 7 VGA 1024i (HT208)", .new = "Headland HT208 (Video 7 VGA 1024i)" },
+        { .old = "ESS AudioDrive ES1688", .new = "ESS AudioDrive ES1688 (Compaq)" }, /* on-board only */
         { 0 }
     };
 
@@ -327,6 +373,18 @@ device_set_context(device_context_t *ctx, const device_t *dev, int inst)
     }
 }
 
+void
+device_set_context(device_context_t *ctx, const device_t *dev, int inst)
+{
+    device_set_context_section(ctx, dev, inst);
+
+    /* Migrate renamed BIOSes. */
+    const char *old_bios = config_get_string(ctx->name, "bios", NULL);
+    const char *new_bios = device_migrate_bios_name(dev, old_bios);
+    if (new_bios != old_bios)
+        config_set_string(ctx->name, "bios", new_bios);
+}
+
 static void
 device_context_common(const device_t *dev, int inst)
 {
@@ -357,6 +415,7 @@ device_add_common(const device_t *dev, void *p, void *params, int inst)
 {
     device_t *init_dev = NULL;
     void     *priv     = NULL;
+    device_context_t outer;
     int16_t   c;
 
     /*
@@ -444,7 +503,9 @@ device_add_common(const device_t *dev, void *p, void *params, int inst)
         fatal("Attempting to add dummy device of type: %s\n", dev->name);
 
     if (p == NULL) {
-        memcpy(&device_prev, &device_current, sizeof(device_context_t));
+        /* Kept here, not in device_prev: that holds one context only, and an
+           init that adds devices, or calls device_context(), overwrites it. */
+        memcpy(&outer, &device_current, sizeof(device_context_t));
         device_set_context(&device_current, dev, inst);
 
         if (dev->init != NULL) {
@@ -458,6 +519,8 @@ device_add_common(const device_t *dev, void *p, void *params, int inst)
                 else
                     device_log("DEVICE: device init failed\n");
 #endif
+
+                memcpy(&device_current, &outer, sizeof(device_context_t));
 
                 devices[c]     = NULL;
                 device_priv[c] = NULL;
@@ -478,7 +541,7 @@ device_add_common(const device_t *dev, void *p, void *params, int inst)
             device_log("DEVICE: device init successful\n");
 #endif
 
-        memcpy(&device_current, &device_prev, sizeof(device_context_t));
+        memcpy(&device_current, &outer, sizeof(device_context_t));
         device_priv[c] = priv;
     } else
         device_priv[c] = p;
