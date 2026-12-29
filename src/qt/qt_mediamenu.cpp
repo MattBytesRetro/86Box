@@ -574,6 +574,34 @@ MediaMenu::refresh(QMenu *parentMenu)
         if (cdrom_is_pd(t))
             menu->addAction(getIconWithIndicator(getMediaIcon(QStringLiteral("pd"), MediaIcon::Image), pixmap_size, QIcon::Normal, New), tr("New &PD cartridge image…"), [this, i]() { cdromNewPd(i); })->setCheckable(false);
         menu->addSeparator();
+        if (cdrom_is_nec_changer(&cdrom[i])) {
+            QMenu *changerMenu = menu->addMenu(tr("NEC MultiSpin 4X4 slots"));
+            for (int slot = 0; slot < NEC_CHANGER_SLOTS; slot++) {
+                QMenu *slotMenu = changerMenu->addMenu(tr("Slot %1").arg(slot + 1));
+                slotMenu->addAction(tr("Mount CD image…"), [this, i, slot]() {
+                    QString filter = tr("CD-ROM images") %
+                        util::DlgFilter(QStringList({ "iso", "cue", "toc", "ccd", "mds", "mdx", "nrg", "chd" })) %
+                        tr("All files") % util::DlgFilter({ "*" }, true);
+                    QString filename = QFileDialog::getOpenFileName(parentWidget, QString(),
+                                                                    getMediaOpenDirectory(), filter);
+                    if (filename.isEmpty())
+                        return;
+                    runctl_sync_pause();
+                    (void) cdrom_changer_set_image(i, slot, filename.toUtf8().constData());
+                    runctl_sync_resume();
+                    config_save();
+                    cdromUpdateMenu(i);
+                });
+                slotMenu->addAction(tr("Empty slot"), [this, i, slot]() {
+                    runctl_sync_pause();
+                    (void) cdrom_changer_set_image(i, slot, "");
+                    runctl_sync_resume();
+                    config_save();
+                    cdromUpdateMenu(i);
+                });
+            }
+            menu->addSeparator();
+        }
         menu->addAction(getIconWithIndicator(img_icon, pixmap_size, QIcon::Normal, Browse), tr("&Image…"), [this, i]() { cdromMount(i, 0, nullptr); })->setCheckable(false);
         menu->addAction(getIconWithIndicator(folder_icon, pixmap_size, QIcon::Normal, Browse), tr("Mount &folder…"), [this, i]() { cdromMount(i, 1, nullptr); })->setCheckable(false);
         menu->addAction(getIconWithIndicator(folder_icon, pixmap_size, QIcon::Normal, Browse), tr("Mount folder (&High Sierra)…"), [this, i]() { cdromMount(i, 3, nullptr); })->setCheckable(false);
