@@ -1,7 +1,8 @@
 name: Sync upstream 86Box master
 
 # Keep this fork's master current without discarding fork-specific CI changes.
-# The sync stops on merge conflicts rather than overwriting or force-pushing.
+# Preserve the fork's customized PR build workflow when it is the only
+# merge conflict. Abort for every other conflict; never force-push.
 on:
   schedule:
     - cron: '17 13 * * *' # Early morning Pacific time (UTC schedule).
@@ -49,9 +50,19 @@ jobs:
           fi
 
           if ! git merge --no-ff --no-edit refs/remotes/upstream/master; then
-            git merge --abort || true
-            echo '::error::Upstream sync has merge conflicts. Fork master was not changed.'
-            exit 1
+            # The fork intentionally replaces upstream's PR build matrix.
+            # Resolve ONLY this known workflow conflict in favor of the fork.
+            conflicts="$(git diff --name-only --diff-filter=U)"
+            if [[ "$conflicts" == ".github/workflows/pr_builds.yml" ]]; then
+              echo '::notice::Keeping fork-specific pr_builds.yml during upstream sync.'
+              git checkout --ours -- .github/workflows/pr_builds.yml
+              git add -- .github/workflows/pr_builds.yml
+              git commit --no-edit
+            else
+              git merge --abort || true
+              echo "::error::Unresolved upstream conflicts: $conflicts"
+              exit 1
+            fi
           fi
 
           # Never use --force. A concurrent update to fork/master makes this
