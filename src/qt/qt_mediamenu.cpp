@@ -548,6 +548,8 @@ MediaMenu::refresh(QMenu *parentMenu)
     });
 
     cdromMenus.clear();
+    for (auto &slotMenus : cdromChangerSlotMenus)
+        slotMenus.clear();
 #ifdef Q_OS_MACOS
     QVector<ioctl_host_drive_t> hostDrives(16);
     hostDrives.resize(ioctl_get_host_drives(hostDrives.data(), hostDrives.size()));
@@ -575,9 +577,10 @@ MediaMenu::refresh(QMenu *parentMenu)
             menu->addAction(getIconWithIndicator(getMediaIcon(QStringLiteral("pd"), MediaIcon::Image), pixmap_size, QIcon::Normal, New), tr("New &PD cartridge image…"), [this, i]() { cdromNewPd(i); })->setCheckable(false);
         menu->addSeparator();
         if (cdrom_is_nec_changer(&cdrom[i])) {
-            QMenu *changerMenu = menu->addMenu(tr("NEC MultiSpin 4X4 slots"));
+            // One changer icon. Its popup lists all four physical slots directly.
             for (int slot = 0; slot < NEC_CHANGER_SLOTS; slot++) {
-                QMenu *slotMenu = changerMenu->addMenu(tr("Slot %1").arg(slot + 1));
+                QMenu *slotMenu = menu->addMenu(tr("Slot %1").arg(slot + 1));
+                cdromChangerSlotMenus[slot][i] = slotMenu;
                 slotMenu->addAction(tr("Mount CD image…"), [this, i, slot]() {
                     QString filter = tr("CD-ROM images") %
                         util::DlgFilter(QStringList({ "iso", "cue", "toc", "ccd", "mds", "mdx", "nrg", "chd" })) %
@@ -1602,6 +1605,26 @@ MediaMenu::cdromUpdateMenu(int i)
         case CDROM_BUS_LPT:
             busName = "LPT";
             break;
+    }
+
+    if (cdrom_is_nec_changer(&cdrom[i])) {
+        // Each entry shows the image in that physical slot, even when it is
+        // not the selected disc (and its image backend is not currently open).
+        for (int slot = 0; slot < NEC_CHANGER_SLOTS; slot++) {
+            QMenu *slotMenu = cdromChangerSlotMenus[slot].value(i, nullptr);
+            if (!slotMenu)
+                continue;
+            const QString path = QString::fromUtf8(cdrom[i].changer_images[slot]);
+            const QString imageName = path.isEmpty() ? tr("(empty)") : QFileInfo(path).fileName();
+            const bool selected = cdrom[i].changer_loaded && (cdrom[i].changer_slot == slot);
+            slotMenu->setTitle(tr("Slot %1: %2%3")
+                                   .arg(slot + 1)
+                                   .arg(imageName)
+                                   .arg(selected ? tr(" [selected]") : QString()));
+            slotMenu->setToolTip(path.isEmpty() ? tr("No disc mounted") : path);
+            slotMenu->setIcon(getMediaIcon(icon_name,
+                                          path.isEmpty() ? MediaIcon::Drive : MediaIcon::Image));
+        }
     }
 
     menu->setIcon(submenuIcon(icon_name, name.isEmpty()));
