@@ -12,6 +12,8 @@
  */
 #include <stdint.h>
 #include <86box/86box.h>
+#include <86box/mem.h>    /* mem_mapping_t used by rom.h and flash.h */
+#include <86box/timer.h>  /* pc_timer_t used by fdc.h */
 #include <86box/device.h>
 #include <86box/machine.h>
 #include <86box/rom.h>
