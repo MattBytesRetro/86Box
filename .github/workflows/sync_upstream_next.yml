@@ -1,0 +1,61 @@
+name: Sync upstream 86Box version/next
+
+# GitHub schedules only run on the fork's default branch (master), but this
+# workflow updates the fork's separate version/next branch.
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+    paths:
+      - '.github/workflows/sync_upstream_next.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: upstream-version-next-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Fast-forward fork version/next from upstream
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out fork
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 1
+          persist-credentials: true
+
+      - name: Fast-forward version/next without overwriting fork commits
+        shell: bash
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/86Box/86Box.git
+          git fetch --no-tags origin +refs/heads/version/next:refs/remotes/origin/version/next
+          git fetch --no-tags upstream +refs/heads/version/next:refs/remotes/upstream/version/next
+
+          fork_sha="$(git rev-parse refs/remotes/origin/version/next)"
+          upstream_sha="$(git rev-parse refs/remotes/upstream/version/next)"
+          echo "Fork version/next: $fork_sha"
+          echo "Upstream version/next: $upstream_sha"
+
+          if [[ "$fork_sha" == "$upstream_sha" ]]; then
+            echo 'Already up to date.'
+            exit 0
+          fi
+
+          if ! git merge-base --is-ancestor "$fork_sha" "$upstream_sha"; then
+            echo '::error::Fork version/next has unique commits or diverged; refusing to overwrite them.'
+            exit 1
+          fi
+
+          # No --force: a concurrent update cannot be silently overwritten.
+          git push origin "$upstream_sha:refs/heads/version/next"
+          echo 'Fork version/next fast-forwarded to upstream.'
