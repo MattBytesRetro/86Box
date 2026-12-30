@@ -1308,6 +1308,8 @@ extern int             machine_at_gw2kma_init(const machine_t *);
 
 /* OPTi Viper */
 extern int             machine_at_rhino8_init(const machine_t *);
+/* Experimental Compaq LTE 5400 firmware bring-up */
+extern int             machine_at_compaq_lte5400_init(const machine_t *);
 
 /* SiS 5501 */
 #ifdef EMU_DEVICE_H
