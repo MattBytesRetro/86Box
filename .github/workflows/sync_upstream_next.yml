@@ -1,7 +1,8 @@
 name: Sync upstream 86Box version/next
 
-# GitHub schedules only run on the fork's default branch (master), but this
-# workflow updates the fork's separate version/next branch.
+# Keep the latest upstream version/next *code*, while preserving this fork's
+# Windows x64-only / ccache CI overrides. GitHub's scheduled workflows run
+# from the default branch, so this workflow lives on master.
 on:
   schedule:
     - cron: '23 * * * *'
@@ -21,41 +22,83 @@ concurrency:
 
 jobs:
   sync:
-    name: Fast-forward fork version/next from upstream
+    name: Merge upstream version/next while retaining fork CI
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-
+    timeout-minutes: 15
     steps:
-      - name: Check out fork
+      - name: Check out fork version/next with complete history
         uses: actions/checkout@v4
         with:
-          ref: master
-          fetch-depth: 1
+          ref: version/next
+          fetch-depth: 0
           persist-credentials: true
 
-      - name: Fast-forward version/next without overwriting fork commits
+      - name: Merge upstream code and retain Windows x64-only CI
         shell: bash
         run: |
           set -euo pipefail
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git remote add upstream https://github.com/86Box/86Box.git
-          git fetch --no-tags origin +refs/heads/version/next:refs/remotes/origin/version/next
           git fetch --no-tags upstream +refs/heads/version/next:refs/remotes/upstream/version/next
 
-          fork_sha="$(git rev-parse refs/remotes/origin/version/next)"
-          upstream_sha="$(git rev-parse refs/remotes/upstream/version/next)"
-          echo "Fork version/next: $fork_sha"
-          echo "Upstream version/next: $upstream_sha"
+          echo "Fork: $(git rev-parse HEAD)"
+          echo "Official upstream: $(git rev-parse refs/remotes/upstream/version/next)"
 
-          if [[ "$fork_sha" == "$upstream_sha" ]]; then
-            echo 'Already up to date.'
+          if git merge-base --is-ancestor refs/remotes/upstream/version/next HEAD; then
+            echo 'Fork already contains all upstream version/next commits.'
             exit 0
           fi
 
-          if ! git merge-base --is-ancestor "$fork_sha" "$upstream_sha"; then
-            echo '::error::Fork version/next has unique commits or diverged; refusing to overwrite them.'
-            exit 1
+          if ! git merge --no-ff --no-edit refs/remotes/upstream/version/next; then
+            # Fork-owned workflow customizations must survive upstream updates.
+            # Never silently resolve conflicts in emulator source code.
+            mapfile -t conflicts < <(git diff --name-only --diff-filter=U)
+            if (( ${#conflicts[@]} == 0 )); then
+              git merge --abort || true
+              echo '::error::Merge failed without identifiable conflict paths.'
+              exit 1
+            fi
+            for file in "${conflicts[@]}"; do
+              case "$file" in
+                .github/workflows/*)
+                  echo "::notice::Keeping fork workflow override: $file"
+                  git checkout --ours -- "$file"
+                  git add -- "$file"
+                  ;;
+                *)
+                  git merge --abort || true
+                  echo "::error::Unresolved non-CI conflict: $file"
+                  exit 1
+                  ;;
+              esac
+            done
+            git commit --no-edit
           fi
 
-          # No --force: a concurrent update cannot be silently overwritten.
-          git push origin "$upstream_sha:refs/heads/version/next"
-          echo 'Fork version/next fast-forwarded to upstream.'
+          # Safety check: never automatically reintroduce any ARM64 build job.
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+          forbidden = re.compile(
+              r'^\s*(?:-\s*)?(?:arch:\s*(?:arm64|aarch64)\b|'
+              r'msystem:\s*CLANGARM64\b|'
+              r'runner:\s*(?:windows-11-arm|ubuntu-\S+-arm|macos-15)\b)',
+              re.I)
+          bad = []
+          for path in sorted(Path('.github/workflows').glob('*.y*ml')):
+              for lineno, line in enumerate(path.read_text().splitlines(), 1):
+                  if not line.lstrip().startswith('#') and forbidden.search(line):
+                      bad.append(f'{path}:{lineno}: {line.strip()}')
+          if bad:
+              print('::error::ARM64 CI job found after upstream merge:\n' +
+                    '\n'.join(bad))
+              sys.exit(1)
+          print('Checked: no active ARM64 matrix entries on version/next.')
+          PY
+
+          # No force-push. Concurrent updates fail safely.
+          git push origin HEAD:refs/heads/version/next
+          echo 'Merged upstream/version/next while preserving fork CI.'
