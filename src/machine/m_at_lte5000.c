@@ -53,7 +53,7 @@ lte5400_fdc_probe_read(uint16_t port, void *priv)
     (void) priv;
 
     if (lte5400_fdc_probe_reads++ < 32)
-        pclog("LTE5400 FDC: IN  %04Xh (sample %u)\\n",
+        pclog("LTE5400 FDC: IN  %04Xh (sample %u)\n",
               port, lte5400_fdc_probe_reads);
 
     return 0xff;
@@ -65,7 +65,7 @@ lte5400_fdc_probe_write(uint16_t port, uint8_t val, void *priv)
     (void) priv;
 
     if (lte5400_fdc_probe_writes++ < 96)
-        pclog("LTE5400 FDC: OUT %04Xh = %02Xh (sample %u)\\n",
+        pclog("LTE5400 FDC: OUT %04Xh = %02Xh (sample %u)\n",
               port, val, lte5400_fdc_probe_writes);
 }
 
@@ -75,7 +75,7 @@ lte5400_opti_probe_read(uint16_t port, void *priv)
     (void) priv;
 
     if (lte5400_opti_probe_reads++ < 16)
-        pclog("LTE5400 OPTi: IN  %04Xh (sample %u)\\n",
+        pclog("LTE5400 OPTi: IN  %04Xh (sample %u)\n",
               port, lte5400_opti_probe_reads);
 
     return 0xff;
@@ -87,7 +87,7 @@ lte5400_opti_probe_write(uint16_t port, uint8_t val, void *priv)
     (void) priv;
 
     if (lte5400_opti_probe_writes++ < 64)
-        pclog("LTE5400 OPTi: OUT %04Xh = %02Xh (sample %u)\\n",
+        pclog("LTE5400 OPTi: OUT %04Xh = %02Xh (sample %u)\n",
               port, val, lte5400_opti_probe_writes);
 }
 
@@ -151,7 +151,7 @@ machine_at_compaq_lte5400_init(const machine_t *model)
                   lte5400_fdc_probe_write, NULL, NULL, NULL);
     io_sethandler(0x0022, 0x0003, lte5400_opti_probe_read, NULL, NULL,
                   lte5400_opti_probe_write, NULL, NULL, NULL);
-    pclog("LTE5400 diagnostics armed (OPTi 22h-24h, FDC 3F0h-3F7h)\\n");
+    pclog("LTE5400 diagnostics armed (OPTi 22h-24h, FDC 3F0h-3F7h)\n");
 
     /* The real system's 256 KiB flash part/aliases still need checking. */
     return ret;
