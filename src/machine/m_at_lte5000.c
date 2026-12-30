@@ -59,8 +59,11 @@ machine_at_compaq_lte5400_init(const machine_t *model)
                       (void *) model->kbc_params);
     device_add_params(&fdc37c6xx_device, (void *) FDC37C665);
 
-    /* The LTE family uses a CL-PD6722 PC Card bridge. */
-    device_add(&pcic_pd6722_device);
+    /* The LTE uses an onboard ISA CL-PD6722. Respect the selected PC Card
+     * controller setting, as in other notebook-specific machine profiles.
+     */
+    if (pcmcia_controller_type == PCMCIA_CONTROLLER_INTERNAL)
+        device_add(machine_get_pcmcia_device(machine));
 
     /* The real system's 256 KiB flash part/aliases still need checking. */
     return ret;
