@@ -5,7 +5,7 @@ name: Sync upstream 86Box master
 # merge conflict. Abort for every other conflict; never force-push.
 on:
   schedule:
-    - cron: '17 13 * * *' # Early morning Pacific time (UTC schedule).
+    - cron: '17 * * * *' # Check upstream/master hourly (UTC).
   workflow_dispatch:
   push:
     branches:
