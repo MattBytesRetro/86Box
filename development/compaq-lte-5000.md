@@ -159,6 +159,16 @@ User-provided screenshot: 86Box 7.0 running the experimental `[OPTi Viper] Compa
 
 **Interpretation:** The two hex values are the POST card's recent I/O codes, *not* evidence that the BIOS completed POST. The video device is not producing a frame. Don't assume `BB` or `C5` is a Compaq-specific fatal error without correlating with an actual Compaq firmware trace.
 
+**ROM-disassembly follow-up (correlated with screenshot):** Verified against the user-supplied flat ROM using a 16-bit x86 disassembly (offsets below are offsets into the 256 KiB image):
+
+- At file offset `3E1FEh`: `B0 C5; E6 80` emits POST **C5**, then `JMP 3E272h`.
+- At `3E28Eh`: `B0 BB; E6 80` emits POST **BB**. The UI reports the *latest code first*; thus **POST: BB C5** is consistent with executing this startup sequence.
+- Immediately after **BB**, the firmware checks `C000:0000` for the `55 AA` video-option-ROM signature and conditionally calls `C000:0003`.
+- It then executes a BIOS disk read with `AH=02h, AL=01h, CH=0, CL=1, DH=0, DL=0`, reading sector 1 of floppy drive **A:** into `0000:7C00`. On CF=1 (read failure), it calls an error routine and loops back to retry without emitting a new POST code. On success it writes **BC** at `3E2C7h` and transfers control to `0000:7C80`.
+- The user's VM summary shows **no hard disk** and a configured 1.44 MB floppy drive **without evidence of a mounted disk image**. A failed floppy read is therefore one *plausible* reason for code **BB** persisting. **This is not evidence that GD7543 emulation, PCI VGA option-ROM execution, or full BIOS POST works.**
+- Controlled next test: mount an actual bootable 1.44 MB DOS/Windows startup floppy image in drive **A:** without changing the ROM or motherboard; reset and see whether the most recent POST code advances to **BC**, or whether anything else changes. A normal boot is **not guaranteed**: this ROM explicitly jumps to `0000:7C80`, rather than the standard boot-sector entry at `0000:7C00`.
+- Note: current 86Box `bios_add()` maps the **upper** 128 KiB of a 256 KiB BIOS at `E0000h-FFFFFh` on the low bus; therefore loading the file with `bios_load_linear(..., C0000h, 262144)` doesn't necessarily mean the file's lower half is mapped as a ROM at `C0000h`. Confirm actual mapping with a trace before attributing the black display to an overlapping BIOS ROM.
+
 **Critical investigation:** `machine_at_compaq_lte5400_init()` currently calls `bios_load_linear(LTE5400_BIOS, 0x000c0000, 262144, 0)`. This loads BIOS contents across `C0000-FFFFF`, the conventional VGA option-ROM area. The LTE's actual flash, shadow and ROM overlay controls are hardware-specific; verify where firmware and the video BIOS should be decoded. The Bachler LTE BIOS reverse-engineering notes explicitly describe unusual OPTi ROM/RAM mapping and a phase-two BIOS that scans option ROMs. Do not blindly move the BIOS base or replace the video device without testing reset-vector behavior.
 
 **Controlled next tests:**
