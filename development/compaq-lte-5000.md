@@ -76,7 +76,9 @@ Please do not commit the BIOS/ROMPaq downloads into this code repository. Any up
 
 - [x] Create separate development branch from synchronized `version/next`.
 - [x] Record family model/board matrix and identify existing chipset/PCMCIA code.
-- [x] Identify a third-party modified 256 KiB flat ROM research image and published checksums; add a local verification probe.\n- [ ] Download and hash-check the flat image; capture BIOS reset vector and ROM/module layout locally.\n- [ ] Obtain verified, lawfully usable, **unmodified** Compaq LTE BIOS image(s) for accurate upstream work; record revision, size, checksums, board compatibility.
+- [x] Identify a third-party modified 256 KiB flat ROM research image and published checksums; add a local verification probe.
+- [ ] Download and hash-check the flat image; capture BIOS reset vector and ROM/module layout locally.
+- [ ] Obtain verified, lawfully usable, **unmodified** Compaq LTE BIOS image(s) for accurate upstream work; record revision, size, checksums, board compatibility.
 - [ ] Determine actual PCI topology and OPTi 602A vs 55x register ownership using firmware traces or real hardware dumps.
 - [ ] Define first machine model/BIOS configuration in a dedicated `src/machine/m_at_lte5000.c` and register in CMake and machine table **only when POST can be tested**.
 - [ ] Implement/extend correct GD7543 VGA + PCI IDs + LCD panel behaviour; run the Compaq Cirrus Windows driver.
