@@ -91,9 +91,9 @@ jobs:
             packages: >-
               qt
         environment:
-          - arch: arm64
-            slug: -arm64
-            runner: macos-15
+          - arch: x86_64
+            slug: -x86_64
+            runner: macos-15-intel
 
     steps:
       - name: Install dependencies
