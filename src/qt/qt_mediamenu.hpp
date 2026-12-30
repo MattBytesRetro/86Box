@@ -131,6 +131,8 @@ private:
     QMap<int, QMenu *> cartridgeMenus;
     QMap<int, QMenu *> floppyMenus;
     QMap<int, QMenu *> cdromMenus;
+    /* One status-bar icon per changer, with four direct slot menu entries. */
+    QMap<int, QMenu *> cdromChangerSlotMenus[4];
     QMap<int, QMenu *> rdiskMenus;
     QMap<int, QMenu *> moMenus;
     QMap<int, QMenu *> tapeMenus;
