@@ -247,7 +247,11 @@ postcard_init(UNUSED(const device_t *info))
     } else if (strstr(machines[machine].name, " IBM PCjr")) {
         postcard_port = 0x10; /* IBM PCjr */
         postcard_ports_num = 3; /* IBM PCjr error ports 11h and 12h */
-    } else if (strstr(machines[machine].name, " Compaq ") && 
+    } else if (machines[machine].init == machine_at_compaq_lte5400_init)
+        /* The LTE 5400 startup BIOS emits its diagnostic stages on port 80h,
+         * unlike older ISA Compaq systems that use port 84h. */
+        postcard_port = 0x80;
+    else if (strstr(machines[machine].name, " Compaq ") && 
                !strstr(machines[machine].name, " Presario ") &&
                !strstr(machines[machine].name, " ProSignia "))
         postcard_port = 0x84; /* ISA Compaq machines */
