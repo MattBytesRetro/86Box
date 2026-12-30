@@ -72,6 +72,28 @@ Useful firmware milestones: verify CPU reset vector and ROM mapping; capture ver
 
 Please do not commit the BIOS/ROMPaq downloads into this code repository. Any upstream 86Box ROM distribution must be reviewed independently for rights and accuracy.
 
+## Cirrus GD7541/GD7543 graphics research (2026-12-30)
+
+User-supplied documentation: [CL-GD7541/GD7543 at The Retro Web](https://theretroweb.com/chip/documentation/cirrus-logic-cl-gd7541-64564e2b1940f051442437.pdf). The exact RetroWeb PDF could not be opened by the research tools, so **register maps and PCI IDs have not been inferred from it**. A readable [Cirrus February 1995 preliminary product bulletin](https://www.bitsavers.org/components/cirrusLogic/graphics/CL-GD7541_Feb95.pdf) confirms:
+- Both are VGA-compatible notebook GUI controllers, PCI or 486 local-bus capable, pin-compatible with GD7542.
+- 1 MiB and 2 MiB display memory configurations, 640x480/800x600 internal LCD support, simultaneous CRT output, hardware cursor, BitBLT and linear VRAM addressing.
+- GD7543 includes additional MotionVideo Acceleration (MVA) and 640x480 24-bit true color; GD7541 omits MVA. **Do not mistake their PCI identities or feature sets for the older GD54xx models.**
+- The document is a **product bulletin**, not a complete programming register reference. Actual chipset register emulation requires a GD754x data book, validated driver traces, or both. This limits immediate full graphics implementation.
+
+The initial emulation scaffold intentionally has **no integrated video device**; it is intended for BIOS/PCI bring-up and will *not* provide a proper LTE laptop display until GD7543 is implemented and connected.
+
+## First executable code milestone (experimental)
+
+The branch now contains `src/machine/m_at_lte5000.c`, CMake registration, a machine header declaration, and an experimental `[OPTi Viper] Compaq LTE 5400` profile.
+
+- Attempts to map a supplied 256 KiB modified research ROM at `C0000h-FFFFFh` (reset vector at `FFFF0h`).
+- Reads only `roms/machines/lte5400/lte5000-xtide-flat-rom.bin` under the configured 86Box ROM directory. **No firmware binaries are committed**.
+- Initializes existing OPTi Viper chipset and CL-PD6722 controller. Keyboard/Super I/O and PCI wiring are temporary approximations; GD7543, 80C51SL, PC87334, LCD and ESS devices are not yet emulated.
+- **Unverified**: compilation, availability of the ROM, actual CPU reset-vector execution, POST, and BIOS boot. This is a bring-up harness rather than working Compaq emulation.
+- The supplied modified ROM was developed on an LTE 5400 and tested on an LTE 5300, hence selecting **LTE 5400** as the first experimental board rather than assuming it applies to every early LTE 5000 variant.
+
+**Next check:** compile with the fork's Windows x64 Qt6 workflow, put the confirmed flat ROM locally at the named path, start the experimental machine with tracing, and record the first failing I/O read or chipset shadow-mapping write. Do not copy proprietary firmware into the GitHub source repository.
+
 ## Bring-up tasks
 
 - [x] Create separate development branch from synchronized `version/next`.
@@ -80,7 +102,7 @@ Please do not commit the BIOS/ROMPaq downloads into this code repository. Any up
 - [ ] Download and hash-check the flat image; capture BIOS reset vector and ROM/module layout locally.
 - [ ] Obtain verified, lawfully usable, **unmodified** Compaq LTE BIOS image(s) for accurate upstream work; record revision, size, checksums, board compatibility.
 - [ ] Determine actual PCI topology and OPTi 602A vs 55x register ownership using firmware traces or real hardware dumps.
-- [ ] Define first machine model/BIOS configuration in a dedicated `src/machine/m_at_lte5000.c` and register in CMake and machine table **only when POST can be tested**.
+- [x] Add **experimental** LTE 5400 BIOS-loader/OPTi Viper scaffold in `src/machine/m_at_lte5000.c` and register it behind availability of a user-supplied 256 KiB ROM; functional POST has **not** been demonstrated.
 - [ ] Implement/extend correct GD7543 VGA + PCI IDs + LCD panel behaviour; run the Compaq Cirrus Windows driver.
 - [ ] Emulate required Intel 80C51SL KBC/embedded-controller commands for POST (not a generic KBC guess).
 - [ ] Verify National PC87334 and ESS688/1688 support; implement missing functionality as needed.
