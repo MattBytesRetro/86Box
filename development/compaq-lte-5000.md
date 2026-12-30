@@ -51,11 +51,32 @@ A real LTE 5000 system BIOS dump is needed to develop and validate low-level, ha
 
 Public research reference: <https://www.bachler.se/lte5000xtide/> describes an extracted **256 KiB patched** LTE 5000-series flash image with XTIDE, tested on LTE 5400 and LTE 5300 hardware. This is *not* a pristine stock BIOS. Evaluate only with appropriate rights and obtain/verify an original unmodified dump for upstream. ROM files belong in a separate `86Box/roms` change, not the code PR.
 
+## BIOS research files now identified (Bachler XTIDE project)
+
+The project page explicitly provides **four deliverables** and published SHA-256 digests (see `SHA256SUMS.txt`). These are **modified** Compaq firmware builds; the author developed them on LTE 5400 and also tested LTE 5300. This establishes a useful research baseline, but does not prove all 5000-series board revisions are compatible.
+
+| File | Purpose | Expected SHA-256 |
+| --- | --- | --- |
+| [lte5000-xtide-flat-rom.bin](https://www.bachler.se/lte5000xtide/downloads/lte5000-xtide-flat-rom.bin) | **256 KiB flat ROM image**; most relevant for emulator bring-up (contains XTIDE patch) | `ad006fe982b50997d407437455e1a27268640fc5ada6e3a87d90502e6be22e30` |
+| [STORM10B.EEF](https://www.bachler.se/lte5000xtide/downloads/STORM10B.EEF) | Compressed ROMPaq firmware payload, **not** a flat memory image | `833e055cf229f52eb5cc2d06c73f63df1a32ee967f8024416e60e415269a6c5f` |
+| [lte5000-xtide.zip](https://www.bachler.se/lte5000xtide/downloads/lte5000-xtide.zip) | ROMPaq flashing utility bundle | `bb142f766182950a882b445ff8d61a05b34739987cc0b4574067c034ff944c2d` |
+| [lte5000-xtide-floppy.img](https://www.bachler.se/lte5000xtide/downloads/lte5000-xtide-floppy.img) | Bootable 1.44 MB firmware **flashing** floppy, not an emulator's BIOS ROM | `cd961bc36ea0e20b37f489187b5811eabf2c0d763fbe58b558d4f85183652aa4` |
+
+Run `python development/probe_lte5000_rom.py /path/to/lte5000-xtide-flat-rom.bin` after downloading the binary to confirm size, checksum and reset-vector bytes without flashing hardware or modifying the file. **Not yet executed against these downloads**; binary fetches were unavailable in the analysis environment on 2026-12-30.
+
+### Firmware/memory-mapping clues
+
+The author reports that the first-stage firmware uses OPTi Viper-specific RAM/ROM shadow mappings that conventional emulators did not reproduce. The patched SystemSoft second-phase `SSFTBIOS` Option ROM scanner copies an 8 KiB XTIDE image into shadow RAM at `D000:0000`, changes mapping to write-protected, then invokes the Option ROM entry at `D000:0003`. Those are valuable emulator trace checkpoints, *not* proof that the unmodified Compaq BIOS behaves identically.
+
+Useful firmware milestones: verify CPU reset vector and ROM mapping; capture very early OPTi Viper config accesses and ROM shadow writes; reach `SSFTBIOS`; then enumerate PCI and PCMCIA and check display initialization. Exact firmware mappings and PCI topology still require confirmation.
+
+Please do not commit the BIOS/ROMPaq downloads into this code repository. Any upstream 86Box ROM distribution must be reviewed independently for rights and accuracy.
+
 ## Bring-up tasks
 
 - [x] Create separate development branch from synchronized `version/next`.
 - [x] Record family model/board matrix and identify existing chipset/PCMCIA code.
-- [ ] Obtain verified, lawfully usable, unmodified Compaq LTE BIOS image(s); record revision, size, checksums, board compatibility.
+- [x] Identify a third-party modified 256 KiB flat ROM research image and published checksums; add a local verification probe.\n- [ ] Download and hash-check the flat image; capture BIOS reset vector and ROM/module layout locally.\n- [ ] Obtain verified, lawfully usable, **unmodified** Compaq LTE BIOS image(s) for accurate upstream work; record revision, size, checksums, board compatibility.
 - [ ] Determine actual PCI topology and OPTi 602A vs 55x register ownership using firmware traces or real hardware dumps.
 - [ ] Define first machine model/BIOS configuration in a dedicated `src/machine/m_at_lte5000.c` and register in CMake and machine table **only when POST can be tested**.
 - [ ] Implement/extend correct GD7543 VGA + PCI IDs + LCD panel behaviour; run the Compaq Cirrus Windows driver.
