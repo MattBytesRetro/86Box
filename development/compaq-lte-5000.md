@@ -114,6 +114,14 @@ The user also supplied a Cirrus GD7543 driver bundle containing 1990s DOS, Windo
 
 **State:** The firmware has been validated *statically*, not booted. No POST, video output, or working operating-system installation can be claimed yet. Windows build CI is still needed for the source branch.
 
+## Live test: black display / no POST values (2026-12-30)
+
+The user's first Windows x64 test boots the experimental machine in 86Box 7.0 with a PCI Cirrus GD5434 diagnostic graphics card, but the emulator reports **No signal** and **POST: -- --**.
+
+**Important new diagnosis:** `src/device/postcard.c` sends all machines whose names contain ` Compaq ` (except Presario/ProSignia) to the old ISA Compaq diagnostic port **84h**. The supplied LTE 5400 firmware's startup code (reset jump `F000:E05B`, with subsequent byte sequence `B0 A0 E6 80 B0 A2 E6 80`) writes POST progress codes to **80h**. Thus the `-- --` display cannot, by itself, prove CPU execution failed; the emulator was simply monitoring the wrong diagnostic port.
+
+The LTE 5400 is now special-cased to port **80h** without changing the 84h behavior of other Compaq models. **This is diagnostic instrumentation, not a BIOS POST fix.** After a newly compiled Windows x64 build is installed, check whether the POST display advances to hex values. If it does, report the codes; if it does not, focus on early ROM execution / OPTi Viper-M shadow mapping. Even if POST advances, an inactive VGA signal may remain until GD7543 / firmware initialization is emulated.
+
 ## Bring-up tasks
 
 - [x] Create separate development branch from synchronized `version/next`.
