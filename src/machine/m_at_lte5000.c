@@ -49,6 +49,12 @@ machine_at_compaq_lte5400_init(const machine_t *model)
     pci_register_slot(0x00, PCI_CARD_NORTHBRIDGE, 0, 0, 0, 0);
     pci_register_slot(0x01, PCI_CARD_SOUTHBRIDGE, 0, 0, 0, 0);
     pci_register_slot(0x10, PCI_CARD_VIDEO, 1, 0, 0, 0);
+    /* Diagnostic expansion slot for a user-selected PCI VGA card.
+     * The real LTE uses onboard GD7543 graphics, which is not implemented.
+     * Generic cards register as PCI_ADD_NORMAL and cannot occupy a
+     * PCI_CARD_VIDEO onboard-only slot. This is NOT physical LTE wiring.
+     */
+    pci_register_slot(0x11, PCI_CARD_NORMAL, 2, 3, 4, 1);
     pci_register_slot(0x14, PCI_CARD_IDE, 2, 0, 0, 0);
 
     device_add(&opti55x_device);
