@@ -161,6 +161,21 @@ The original machine scaffold used `fdc37c6xx_device` (`FDC37C665`), an **SMC Su
 
 **Retest:** install a Windows x64 development build containing `02810207f229` (or later), keep the same modified BIOS and diagnostic floppy mounted, hard-reset the LTE VM, and report the POST numbers. The diagnostic floppy writes `BD` to port 80h if successfully entered; `BD BC` would indicate progress past the read. `BB C5` again would mean this substitution was insufficient, and the next step should be tracing the BIOS's INT 13h vector, error status, and video-option-ROM entry.
 
+## Second test: still BB C5 after generic AT FDC (2026-12-30)
+
+The user tested the newly compiled Windows x64 build containing the standard AT floppy-controller substitution with the custom diagnostic image mounted. The display remains **No signal** and the 86Box POST card remains **BB C5**. Thus the FDC substitution is **not sufficient**; don't infer that the disk image was invalid, the CPU has stopped, or that no guest I/O is occurring.
+
+**Two concrete findings from code and firmware:**
+
+1. The LTE machine reserved PCI slot 10h as `PCI_CARD_VIDEO` but had **no normal PCI slot**. 86Box's external PCI GD5434 device registers using `PCI_ADD_NORMAL`, while the onboard-video slot requires `PCI_ADD_VIDEO`; consequently the selected substitute card could not be assigned to that slot. The development branch now registers a **temporary** `PCI_CARD_NORMAL` slot at 11h for the test GD5434. Real LTE 5400 PCI wiring/onboard GD7543 remains unimplemented; do not treat the test expansion slot as historically accurate.
+2. The supplied 256 KiB ROM's **BB** routine (`FE00:028E`, file offset `3E28Eh`) sets an INT 13h handler pointing into the ROM (`FE00:13E9`, file offset `3F3E9h`) before attempting to read floppy sector 1. This is a dedicated low-level floppy controller routine, not proof that a normal POST BIOS disk service has initialized. It directly operates FDC ports `03F2h/03F4h/03F5h/03F7h` and may be part of the firmware recovery/flashing path. Its repeated failure could depend on FDC/PIC/DMA/BIOS status or an earlier ROM-loader failure; **the root cause has not been established**.
+
+**Instrumented next build:** The LTE-only source now adds bounded passive I/O probes for OPTi ports `22h-24h` and FDC ports `3F0h-3F7h`. Probe reads return `FFh`, which 86Box combines via AND and therefore does not modify the real device's read result; writes reach both handlers unchanged. Logs are capped at 32 FDC reads, 96 FDC writes, 16 OPTi reads, and 64 OPTi writes per machine start. These are **experimental debug probes**, not permanent machine emulation.
+
+**Retest procedure:** Build the new Windows x64 Qt6 version, keep the same verified BIOS and mounted diagnostic floppy, hard-reset, and report whether the monitor signal becomes active or POST progresses. For deeper analysis, use **Action → Toggle on-screen display → Show Log** and provide the entries beginning `LTE5400 FDC:` / `LTE5400 OPTi:`; alternatively start 86Box with its `-L`/`--logfile` option to save the trace. A missing FDC trace indicates the firmware may be looping before reaching the read; command writes without successful read suggest FDC/DMA/IRQ/drive troubleshooting.
+
+Do not force a guessed success code into the POST card or patch the ROM to bypass errors; we need to establish what hardware the BIOS actually expects.
+
 ## First observed POST bring-up (2026-12-30)
 
 User-provided screenshot: 86Box 7.0 running the experimental `[OPTi Viper] Compaq LTE 5400` profile. It reports **POST: BB C5**, an entirely black monitor, and **No signal**. The screenshot's VM configuration lists a **125 MHz Pentium OverDrive MMX**, **72 MB RAM**, **PCI Cirrus GD5434**, and no audio or hard disk.
