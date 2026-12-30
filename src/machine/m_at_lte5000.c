@@ -52,12 +52,21 @@ machine_at_compaq_lte5400_init(const machine_t *model)
 
     device_add(&opti55x_device);
 
-    /* Provisional keyboard and Super I/O substitutions for firmware
-     * tracing, not replacements for Compaq's 80C51SL and PC87334.
+    /* The real LTE uses a Compaq-specific 80C51SL controller and a
+     * National PC87334 Super I/O. The generic KBC remains a placeholder.
      */
     device_add_params(machine_get_kbc_device(machine),
                       (void *) model->kbc_params);
-    device_add_params(&fdc37c6xx_device, (void *) FDC37C665);
+
+    /* TEMPORARY DIAGNOSTIC: remove the unrelated SMC FDC37C665 Super I/O
+     * substitution and use 86Box's standard AT floppy controller instead.
+     * The BIOS currently reaches POST BB then retries an INT 13h floppy
+     * read without reaching the boot-sector diagnostic. This isolates
+     * floppy-controller compatibility as one possible blocker; it is NOT
+     * an emulation of the LTE's National PC87334 and must be revisited.
+     */
+    if (fdc_current[0] == FDC_INTERNAL)
+        device_add(&fdc_at_device);
 
     /* The LTE uses an onboard ISA CL-PD6722. Respect the selected PC Card
      * controller setting, as in other notebook-specific machine profiles.
