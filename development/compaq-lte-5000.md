@@ -62,7 +62,7 @@ The project page explicitly provides **four deliverables** and published SHA-256
 | [lte5000-xtide.zip](https://www.bachler.se/lte5000xtide/downloads/lte5000-xtide.zip) | ROMPaq flashing utility bundle | `bb142f766182950a882b445ff8d61a05b34739987cc0b4574067c034ff944c2d` |
 | [lte5000-xtide-floppy.img](https://www.bachler.se/lte5000xtide/downloads/lte5000-xtide-floppy.img) | Bootable 1.44 MB firmware **flashing** floppy, not an emulator's BIOS ROM | `cd961bc36ea0e20b37f489187b5811eabf2c0d763fbe58b558d4f85183652aa4` |
 
-Run `python development/probe_lte5000_rom.py /path/to/lte5000-xtide-flat-rom.bin` after downloading the binary to confirm size, checksum and reset-vector bytes without flashing hardware or modifying the file. **Not yet executed against these downloads**; binary fetches were unavailable in the analysis environment on 2026-12-30.
+Run `python development/probe_lte5000_rom.py /path/to/lte5000-xtide-flat-rom.bin` after downloading the binary to confirm size, checksum and reset-vector bytes without flashing hardware or modifying the file. **Executed and SHA-256 verified on the user-supplied flat ROM on 2026-12-30.** See findings below. No binary has been committed.
 
 ### Firmware/memory-mapping clues
 
@@ -94,12 +94,32 @@ The branch now contains `src/machine/m_at_lte5000.c`, CMake registration, a mach
 
 **Next check:** compile with the fork's Windows x64 Qt6 workflow, put the confirmed flat ROM locally at the named path, start the experimental machine with tracing, and record the first failing I/O read or chipset shadow-mapping write. Do not copy proprietary firmware into the GitHub source repository.
 
+## Verified user-supplied ROM: static analysis (2026-12-30)
+
+The user provided `lte5000-xtide-flat-rom.bin` directly. This was examined locally **without flashing, booting, or uploading the firmware to GitHub**.
+
+- **Size:** exactly 262,144 bytes (256 KiB).
+- **SHA-256:** `ad006fe982b50997d407437455e1a27268640fc5ada6e3a87d90502e6be22e30` — matches the project author's published checksum.
+- **Assumed 20-bit BIOS mapping:** `C0000h–FFFFFh` (offset `0h–3FFFFh`). 86Box's `bios_load_linear` can map a 256 KiB image at `C0000h`.
+- **CPU reset vector** at flash offset `3FFF0h`: `EA 5B E0 00 F0`, a far jump to `F000:E05B` (physical `FE05Bh`, file offset `3E05Bh`). This target is populated and disassembles as 16-bit x86 startup code.
+- **First startup I/O** at file offset `3E05Bh`: `mov al,0ACh; out 22h,al; in al,80h; mov al,5Bh; out 24h,al`. The existing `opti55x.c` handles port `22h/24h` but currently **has no write handler for index ACh** (only its default case). Determine the actual Viper-M register behavior before changing global chipset emulation.
+- **Additional early boot I/O:** writes zeros to `0480h–048Fh` and writes `F3h` to `02A0h` before the next stage. The meaning/required emulation of these writes is not yet confirmed.
+- **Firmware modules:** `SSFTBIOS` strings at offsets `0EC02h`, `193B9h`, `3EF65h`; `XTIDE` references at `0C5EBh`, `2910Eh`, `2BBEBh`, `3FF05h`.
+- **Embedded Cirrus video firmware:** `CVGA` module marker at `30002h`; `GD7543` identification text at `30046h` with nearby text reading `BIOS Version 1.1`. This is evidence that the machine firmware embeds Cirrus video support, but **does not** mean 86Box's GD54xx device implements GD7543 hardware.
+- **Other ROM signatures:** `55 AA` at offsets `2C000h` (length byte 16 = 8 KiB) and `2F000h` (length byte 8 = 4 KiB). Interpret embedded ROM/module boundaries cautiously; not every 55AA string denotes an externally mapped PCI option ROM.
+
+### Additional graphics driver evidence
+
+The user also supplied a Cirrus GD7543 driver bundle containing 1990s DOS, Windows 3.x, Windows 95/98, NT, and OS/2 drivers. Its Windows 95 `754X.INF` explicitly matches PCI hardware ID **`PCI\\VEN_1013&DEV_00AC`** to the Cirrus 754X driver. Use that ID as a testable lead when implementing PCI graphics; verify against real LTE PCI configuration data rather than treating a generic driver bundle as definitive evidence of the LTE's own PCI device ID. Do not commit the third-party driver binaries.
+
+**State:** The firmware has been validated *statically*, not booted. No POST, video output, or working operating-system installation can be claimed yet. Windows build CI is still needed for the source branch.
+
 ## Bring-up tasks
 
 - [x] Create separate development branch from synchronized `version/next`.
 - [x] Record family model/board matrix and identify existing chipset/PCMCIA code.
 - [x] Identify a third-party modified 256 KiB flat ROM research image and published checksums; add a local verification probe.
-- [ ] Download and hash-check the flat image; capture BIOS reset vector and ROM/module layout locally.
+- [x] Hash-check the provided flat image; decode its F000:E05B reset vector, OPTi port writes and embedded modules.
 - [ ] Obtain verified, lawfully usable, **unmodified** Compaq LTE BIOS image(s) for accurate upstream work; record revision, size, checksums, board compatibility.
 - [ ] Determine actual PCI topology and OPTi 602A vs 55x register ownership using firmware traces or real hardware dumps.
 - [x] Add **experimental** LTE 5400 BIOS-loader/OPTi Viper scaffold in `src/machine/m_at_lte5000.c` and register it behind availability of a user-supplied 256 KiB ROM; functional POST has **not** been demonstrated.
