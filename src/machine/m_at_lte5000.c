@@ -21,6 +21,7 @@
 #include <86box/chipset.h>
 #include <86box/keyboard.h>
 #include <86box/fdc.h>
+#include <86box/fdc_ext.h>  /* fdc_current and FDC_INTERNAL */
 #include <86box/sio.h>
 #include <86box/pcmcia.h>
 #include <86box/flash.h>
