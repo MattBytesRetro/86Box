@@ -15,6 +15,7 @@
  *          Copyright 2021 Joakim L. Gilje
  */
 #include <cstdint>
+#include <algorithm>
 #include <QSignalBlocker>
 #include <QFormLayout>
 #include <QLabel>
@@ -373,6 +374,22 @@ cdromTypeFits(int bus, int type)
     return supported == bus || (supported == BUS_TYPE_BOTH && (bus == CDROM_BUS_ATAPI || bus == CDROM_BUS_SCSI));
 }
 
+/* Sort the displayed CD-ROM models without reordering cdrom_drive_types[]:
+ * its original indices are persisted as the selected model's user data. */
+static QVector<QPair<QString, int>>
+sortedCDROMTypes(int bus)
+{
+    QVector<QPair<QString, int>> entries;
+    for (int i = 0; cdrom_drive_types[i].bus_type != BUS_TYPE_NONE; ++i)
+        if (cdromTypeFits(bus, i))
+            entries.append({ CDROMName(i), i });
+
+    std::stable_sort(entries.begin(), entries.end(), [](const auto &a, const auto &b) {
+        return Models::NameLess(a.first, b.first);
+    });
+    return entries;
+}
+
 static void
 setCDROMType(QAbstractItemModel *model, const QModelIndex &idx, int type)
 {
@@ -550,9 +567,8 @@ SettingsFloppyCDROM::SettingsFloppyCDROM(QWidget *parent)
     });
     auto *optical = new Harddrives::DriveList(ui->treeViewCDROM, ui->cdControls, tr("Add a new CD-ROM drive"),
         DEV_CDROM, CDROM_NUM, ui->comboBoxBus, [](QComboBox &types, int bus) {
-        for (int i = 0; cdrom_drive_types[i].bus_type != BUS_TYPE_NONE; ++i)
-            if (cdromTypeFits(bus, i))
-                types.addItem(CDROMName(i), i);
+        for (const auto &entry : sortedCDROMTypes(bus))
+            types.addItem(entry.first, entry.second);
     }, [this](const QModelIndex &idx, int bus, int channel, int type) {
         auto *model = ui->treeViewCDROM->model();
         setCDROMBus(model, idx, bus, type, channel);
@@ -871,27 +887,19 @@ SettingsFloppyCDROM::onCDROMRowChanged(const QModelIndex &current)
     auto *modelType  = ui->comboBoxCDROMType->model();
     int   removeRows = modelType->rowCount();
 
-    uint32_t j               = 0;
-    int      selectedTypeRow = 0;
-    int      eligibleRows    = 0;
+    const auto sortedTypes = sortedCDROMTypes(bus);
     scCDROMType->removeRows();
     Models::Batch typeRows(modelType);
-    while (cdrom_drive_types[j].bus_type != BUS_TYPE_NONE) {
-        if (cdromTypeFits(bus, j)) {
-            QString name = CDROMName(j);
-            typeRows.add(name, j);
-            scCDROMType->addDevice(nullptr, name);
-            if (type == j)
-                selectedTypeRow = eligibleRows;
-            ++eligibleRows;
-        }
-        ++j;
+    for (const auto &entry : sortedTypes) {
+        typeRows.add(entry.first, entry.second);
+        scCDROMType->addDevice(nullptr, entry.first);
     }
     typeRows.commit();
     modelType->removeRows(0, removeRows);
-    ui->comboBoxCDROMType->setEnabled(eligibleRows > 1);
+    ui->comboBoxCDROMType->setEnabled(sortedTypes.size() > 1);
+    const int selectedTypeRow = ui->comboBoxCDROMType->findData(type);
     ui->comboBoxCDROMType->setCurrentIndex(-1);
-    ui->comboBoxCDROMType->setCurrentIndex(selectedTypeRow);
+    ui->comboBoxCDROMType->setCurrentIndex(selectedTypeRow >= 0 ? selectedTypeRow : 0);
     ui->comboBoxCDROMType->setToolTip(ui->comboBoxCDROMType->currentText());
     refreshOpticalSpeeds();
 
