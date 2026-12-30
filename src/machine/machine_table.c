@@ -52,6 +52,7 @@
 #include <86box/thread.h>
 #include <86box/network.h>
 #include <86box/machine.h>
+#include <86box/m_mindset.h>
 
 const machine_filter_t machine_types[] = {
     { "None",                             MACHINE_TYPE_NONE        },
@@ -190,6 +191,20 @@ const machine_filter_t machine_chipsets[] = {
     { "WD76C10",                    MACHINE_CHIPSET_WD76C10             }
 };
 
+/* The multiplier is hardwired to 3 or 4.5. */
+static const machine_cpu_fit_t cobalt3k_fits[] = {
+    { "k6_2",  300000000, 3.0 },
+    { "k6_2",  450000000, 4.5 },
+    { "k6_2p", 300000000, 3.0 },
+    { "k6_2p", 450000000, 4.5 },
+    { "k6_3",  300000000, 3.0 },
+    { "k6_3",  450000000, 4.5 },
+    { "k6_3p", 300000000, 3.0 },
+    { "k6_3p", 450000000, 4.5 },
+    { "mii",   300000000, 3.0 },
+    { NULL }
+};
+
 /*
    NOTE: The AMI MegaKey tests were done on a real Intel Advanced/ATX
      (thanks, MrKsoft for running my AMIKEY.COM on it), but the
@@ -236,7 +251,7 @@ const machine_t machines[] = {
             .max_multi   = 0
         },
         .bus_flags = MACHINE_PC5150,
-        .flags     = MACHINE_FLAGS_NONE,
+        .flags     = MACHINE_TURBO_XT_IO,
         .ram       = {
             .min  = 16,
             .max  = 64,
@@ -283,7 +298,7 @@ const machine_t machines[] = {
             .max_multi   = 0
         },
         .bus_flags = MACHINE_PC5150,
-        .flags     = MACHINE_FLAGS_NONE,
+        .flags     = MACHINE_TURBO_XT_IO,
         .ram       = {
             .min  = 64,
             .max  = 256,
@@ -432,7 +447,7 @@ const machine_t machines[] = {
             .max_multi   = 0
         },
         .bus_flags = MACHINE_PC,
-        .flags     = MACHINE_FLAGS_NONE,
+        .flags     = MACHINE_TURBO_XT_IO,
         .ram       = {
             .min  = 64,
             .max  = 256,
@@ -479,7 +494,7 @@ const machine_t machines[] = {
             .max_multi   = 0
         },
         .bus_flags = MACHINE_PC,
-        .flags     = MACHINE_FLAGS_NONE,
+        .flags     = MACHINE_TURBO_XT_IO,
         .ram       = {
             .min  = 256,
             .max  = 640,
@@ -530,7 +545,7 @@ const machine_t machines[] = {
             .max_multi   = 0
         },
         .bus_flags = MACHINE_PC,
-        .flags     = MACHINE_VIDEO_FIXED,
+        .flags     = MACHINE_VIDEO_FIXED | MACHINE_TURBO_XT_IO,
         .ram       = {
             .min  = 64,
             .max  = 640,
@@ -1752,7 +1767,7 @@ const machine_t machines[] = {
             .max_multi   = 0
         },
         .bus_flags = MACHINE_PC,
-        .flags     = MACHINE_FLAGS_NONE,
+        .flags     = MACHINE_TURBO_XT_IO,
         .ram       = {
             .min  = 64,
             .max  = 640,
@@ -3163,6 +3178,9 @@ const machine_t machines[] = {
             .min_multi   = 0,
             .max_multi   = 0
         },
+        /* The IPL checks the PIT by counting port reads: with the turbo XT I/O wait
+           states it counts too few and halts. */
+        .cpu_io_cycles = 5,
         .bus_flags = MACHINE_PC,
         .flags     = MACHINE_VIDEO_FIXED | MACHINE_FDC | MACHINE_KEYBOARD | MACHINE_MOUSE | MACHINE_JAPANESE | MACHINE_UART_PRI,
         .ram       = {
@@ -3355,7 +3373,8 @@ const machine_t machines[] = {
             .min_voltage = 0,
             .max_voltage = 0,
             .min_multi   = 0,
-            .max_multi   = 0
+            .max_multi   = 0,
+            .fits        = CPU_FITS({ "8086_mazovia", 4772728, 1.0 })
         },
         .bus_flags = MACHINE_PC,
         .flags     = MACHINE_FLAGS_NONE,
@@ -3401,7 +3420,10 @@ const machine_t machines[] = {
             .min_voltage = 0,
             .max_voltage = 0,
             .min_multi   = 0,
-            .max_multi   = 0
+            .max_multi   = 0,
+            /* The limits above allow 0.84 MHz either way, so the Mazovia's
+               4.77 MHz CPU would fit too. */
+            .fits        = CPU_FITS({ "8086_mazovia", 4915200, 1.0 })
         },
         .bus_flags = MACHINE_PC,
         .flags     = MACHINE_VIDEO | MACHINE_KEYBOARD | MACHINE_FDC | MACHINE_SOFTFLOAT_ONLY,
@@ -3860,6 +3882,7 @@ const machine_t machines[] = {
         .vid_device               = &mindset_video_device,
         .snd_device               = &mindset_sound_device,
         .net_device               = NULL,
+        .hdc_device               = &mindset_sasi_device,
         .aliases                  = { "" }
     },
     {
@@ -6299,7 +6322,9 @@ const machine_t machines[] = {
             .min_voltage = 0,
             .max_voltage = 0,
             .min_multi   = 0,
-            .max_multi   = 0
+            .max_multi   = 0,
+            /* Only shipped with a 12 MHz 286. */
+            .fits        = CPU_FITS({ "286", 12500000, 1.0 })
         },
         .bus_flags = MACHINE_BUS_PS2,
         .flags     = MACHINE_VIDEO_FIXED | MACHINE_SOUND | MACHINE_KEYBOARD,
@@ -6347,7 +6372,13 @@ const machine_t machines[] = {
             .min_voltage = 0,
             .max_voltage = 0,
             .min_multi   = 0,
-            .max_multi   = 0
+            .max_multi   = 0,
+            /* 8 and 10 MHz only: the bus tolerance would admit a 9.54 MHz V30. */
+            .fits        = CPU_FITS(
+                { "necv30", 8000000,   1.0 },
+                { "necv30", 10000000,  1.0 },
+                { "286",    8000000,   1.0 },
+                { "286",    10000000,  1.0 })
         },
         .bus_flags = MACHINE_PC98,
         .flags     = MACHINE_VIDEO_FIXED | MACHINE_KEYBOARD | MACHINE_FDC | MACHINE_MOUSE | MACHINE_LPT_PRI | MACHINE_UART_PRI,
@@ -9132,7 +9163,8 @@ const machine_t machines[] = {
             .min_voltage = 0,
             .max_voltage = 0,
             .min_multi   = 0,
-            .max_multi   = 2.0
+            .max_multi   = 2.0,
+            .board       = machine_pc9801da_cpu_board
         },
         .bus_flags = MACHINE_PC98,
         .flags     = MACHINE_VIDEO_FIXED | MACHINE_KEYBOARD | MACHINE_FDC | MACHINE_MOUSE | MACHINE_LPT_PRI | MACHINE_SOUND | MACHINE_SOUND_FIXED | MACHINE_SCSI | MACHINE_UART_PRI,
@@ -11248,7 +11280,7 @@ const machine_t machines[] = {
         .vid_device               = &gd5428_onboard_device,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_ali5213_device,
+        .hdc_device               = &ide_ali5213_device,
         .aliases                  = { "" }
     },
     /* This has an AMIKey-2, which is an updated version of type 'H'. */
@@ -12374,7 +12406,7 @@ const machine_t machines[] = {
         .vid_device               = &gd5428_vlb_onboard_device,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_opti611_vlb_device,
+        .hdc_device               = &ide_opti611_vlb_device,
         .aliases                  = { "" }
     },
     /* Version 1.0 has an AMIKEY-2, version 2.0 has a VIA VT82C42N KBC. */
@@ -12716,7 +12748,7 @@ const machine_t machines[] = {
         .vid_device               = &s3_trio32_onboard_vlb_device,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd640_vlb_pri_device,
+        .hdc_device               = &ide_cmd640_vlb_pri_device,
         .aliases                  = { "" }
     },
     /* Has JetKey v5.0G KBC Firmware which is a clone of AMIKey type F. */
@@ -12861,7 +12893,7 @@ const machine_t machines[] = {
         .vid_device               = &mach64gx_vlb_onboard_device,
         .snd_device               = &ess_688_device,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd640_vlb_pri_device,
+        .hdc_device               = &ide_cmd640_vlb_pri_device,
         .aliases                  = { "Micronics 09-00232-xx", "" }
     },
     /* TriGem AMIBIOS Pre-Color with TriGem AMI 'Z' keyboard controller */
@@ -13056,7 +13088,7 @@ const machine_t machines[] = {
         .vid_device               = &pc9821ap2_video_device,
         .snd_device               = &pc98_86_internal_device,
         .net_device               = NULL,
-        .ide_device               = &ide_pc9821ap2_device,
+        .hdc_device               = &ide_pc9821ap2_device,
         .aliases                  = { "PC-9821AP2", "PC98AP2", "" }
     },
     /* Supplied getitf98 BX4 firmware.  Onboard CL-GD5430 window accelerator on
@@ -13079,7 +13111,14 @@ const machine_t machines[] = {
             .min_voltage = 0,
             .max_voltage = 0,
             .min_multi = 2,
-            .max_multi = 3
+            .max_multi = 3,
+            /* NEC's BX4/U2 has a DX2-66, the DX4-100 is its documented ODP, and
+               the 83 MHz Pentium OverDrive matches its 33 MHz bus. */
+            .fits = CPU_FITS(
+                { "i486dx2",       66666666,  2.0 },
+                { "i486dx2_slenh", 66666666,  2.0 },
+                { "idx4",          100000000, 3.0 },
+                { "pentium_p24t",  83333333,  2.5 })
         },
         .bus_flags = MACHINE_PC98,
         .flags = MACHINE_VIDEO_FIXED | MACHINE_KEYBOARD | MACHINE_FDC | MACHINE_MOUSE | MACHINE_LPT_PRI | MACHINE_IDE_DUAL | MACHINE_SOUND | MACHINE_UART_PRI,
@@ -13109,7 +13148,7 @@ const machine_t machines[] = {
         /* The ITF tests the onboard IDE work RAM (F800:1BF2: 1E8Eh <- 81h,
            then DA000h..DBFFFh written and compared) and halts with MEMORY
            ERROR when it is missing.  Two banks behind 0432h. */
-        .ide_device               = &ide_pc9801bx4_device,
+        .hdc_device               = &ide_pc9801bx4_device,
         .aliases = { "PC-9801BX4", "PC98BX4", "" }
     },
     /* The BX4's board and firmware with the 063Dh strap set and a 2nd CCU
@@ -13133,7 +13172,13 @@ const machine_t machines[] = {
             .min_voltage = 0,
             .max_voltage = 0,
             .min_multi = 2,
-            .max_multi = 3
+            .max_multi = 3,
+            /* The measured Xe10 has an Am486DX4 (reset signature 0432h, no
+               CPUID), which the firmware's 063Dh strap turns into a DX4-100. */
+            .fits = CPU_FITS(
+                { "idx4",         100000000, 3.0 },
+                { "am486dx4",     100000000, 3.0 },
+                { "pentium_p24t", 83333333,  2.5 })
         },
         .bus_flags = MACHINE_PC98,
         .flags = MACHINE_VIDEO_FIXED | MACHINE_KEYBOARD | MACHINE_FDC | MACHINE_MOUSE | MACHINE_LPT_PRI | MACHINE_IDE_DUAL | MACHINE_SOUND | MACHINE_UART_PRI | MACHINE_UART_QUA,
@@ -13163,7 +13208,7 @@ const machine_t machines[] = {
         /* The ITF tests the onboard IDE work RAM (F800:1BF2: 1E8Eh <- 81h,
            then DA000h..DBFFFh written and compared) and halts with MEMORY
            ERROR when it is missing.  Two banks behind 0432h. */
-        .ide_device               = &ide_pc9801bx4_device,
+        .hdc_device               = &ide_pc9801bx4_device,
         .aliases = { "PC-9821XE10", "PC98XE10", "" }
     },
 
@@ -13657,7 +13702,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd640_pci_single_channel_device,
+        .hdc_device               = &ide_cmd640_pci_single_channel_device,
         .aliases                  = { "" }
     },
     /* This has an AMIKey-2, which is an updated version of type 'H'. */
@@ -14049,7 +14094,7 @@ const machine_t machines[] = {
         .vid_device               = &gd5436_onboard_pci_ics_device,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_rz1000_pci_single_channel_device,
+        .hdc_device               = &ide_rz1000_pci_single_channel_device,
         .aliases                  = { "" }
     },
     /* This most likely has a standalone AMI Megakey 1993, which is type 'P', like the below Tekram board. */
@@ -14149,7 +14194,7 @@ const machine_t machines[] = {
         .vid_device               = &gd5430_onboard_vlb_device,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_opti611_vlb_device,
+        .hdc_device               = &ide_opti611_vlb_device,
         .aliases                  = { "Aptiva 510", "Aptiva 710", "Aptiva Vision", "" }
     },
     /* has a Phoenix PLCC Multikey copyrighted 1993, version unknown. */
@@ -14199,7 +14244,7 @@ const machine_t machines[] = {
         .vid_device               = &gd5428_vlb_onboard_pb450_device,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_opti611_vlb_device,
+        .hdc_device               = &ide_opti611_vlb_device,
         .aliases                  = { "Packard Bell Firehawk", "" }
     },
     /* Has Acer KBC firmware. */
@@ -14248,7 +14293,7 @@ const machine_t machines[] = {
         .vid_device               = &gd5434_onboard_pci_device,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd640_pci_legacy_only_device,
+        .hdc_device               = &ide_cmd640_pci_legacy_only_device,
         .aliases                  = { "" }
     },
     /* This has an AMIKey-2, which is type 'H'. */
@@ -14782,7 +14827,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd640_pci_legacy_only_device,
+        .hdc_device               = &ide_cmd640_pci_legacy_only_device,
         .aliases                  = { "" }
     },
     /* Has AMIKey Z(!) KBC firmware. */
@@ -14880,7 +14925,7 @@ const machine_t machines[] = {
         .vid_device               = &gd5430_onboard_pci_device,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd640_pci_device,
+        .hdc_device               = &ide_cmd640_pci_device,
         .aliases                  = { "Epson ActionTower 7300", "Epson ActionTower 7500", "Epson ActionTower 8400", "" }
     },
     /* This has the UMC 88xx on-chip KBC. All the copies of the BIOS string I can find, end in
@@ -15626,7 +15671,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd640_pci_legacy_only_device,
+        .hdc_device               = &ide_cmd640_pci_legacy_only_device,
         .aliases                  = { "AMI S701", "" }
     },
     /* Has AMIKey F KBC firmware (AMIKey). */
@@ -15915,7 +15960,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_rz1000_pci_single_channel_device,
+        .hdc_device               = &ide_rz1000_pci_single_channel_device,
         .aliases                  = { "Intel Batman's Revenge", "Intel Premiere/PCI Expandable Desktop", "" }
     },
     /* Likely has Phoenix MultiKey KBC firmware */
@@ -15964,7 +16009,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = NULL,
+        .hdc_device               = NULL,
         .aliases                  = { "IBM PC Server 300 (type 8640)", "" }
     },
     /* The M5Pi appears to have a Phoenix MultiKey KBC firmware according to photos. */
@@ -16013,7 +16058,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_w83769f_pci_single_channel_device,
+        .hdc_device               = &ide_w83769f_pci_single_channel_device,
         .aliases                  = { "" }
     },
     /* This has the Phoenix MultiKey KBC firmware. */
@@ -16062,7 +16107,7 @@ const machine_t machines[] = {
         .vid_device               = &gd5434_onboard_pci_device,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd640_pci_single_channel_legacy_only_device,
+        .hdc_device               = &ide_cmd640_pci_single_channel_legacy_only_device,
         .aliases                  = { "Packard Bell Robin LC", "Intel Robin LC", "" }
     },
 
@@ -16166,7 +16211,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_opti611_vlb_device,
+        .hdc_device               = &ide_opti611_vlb_device,
         .aliases                  = { "AMI S75", "" }
     },
     /* Has a VIA VT82C42N KBC with AMI 'F' firmware */
@@ -16361,7 +16406,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd640_pci_legacy_only_device,
+        .hdc_device               = &ide_cmd640_pci_legacy_only_device,
         .aliases                  = { "AMI S722", "" }
     },
     /* This has an AMIKey-2, which is type 'H'. */
@@ -16410,7 +16455,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd640_pci_device,
+        .hdc_device               = &ide_cmd640_pci_device,
         .aliases                  = { "" }
     },
     /* This has an AMIKey-2, which is type 'H'. */
@@ -16459,7 +16504,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd640_pci_device,
+        .hdc_device               = &ide_cmd640_pci_device,
         .aliases                  = { "" }
     },
 
@@ -16561,14 +16606,13 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd640_pci_device,
+        .hdc_device               = &ide_cmd640_pci_device,
         .aliases                  = { "" }
     },
 
     /* Socket 5 machines */
     /* NEC PC-9821An: the Ap2's board with a Pentium 90 (60 MHz x 1.5) in a
-       296-pin socket, C-BUS with two A-Mate local-bus slots, no PCI.  The
-       CPU choices (P90, WinChip 2 240) are listed in cpu_is_eligible(). */
+       296-pin socket, C-BUS with two A-Mate local-bus slots, no PCI. */
     {
         .name              = "[C-BUS] NEC PC-9821An",
         .internal_name     = "pc9821an",
@@ -16587,7 +16631,40 @@ const machine_t machines[] = {
             .min_voltage = 3520,
             .max_voltage = 3520,
             .min_multi = 1.5,
-            .max_multi = 4.0
+            .max_multi = 4.0,
+            /* No board setting for the bus or the 1.5x strap, and the 296-hole
+               socket takes no 320-pin OverDrive. Owners' reports are in
+               doc/specifications/pc98-an-experimental.md. */
+            .fits = CPU_FITS(
+                /* These drop in; the WinChips read the 1.5x strap as 4x. */
+                { "pentium_p54c", 90000000,  1.5 },
+                { "winchip",      240000000, 4.0 },
+                { "winchip2",     240000000, 4.0 },
+                { "k5_ssa5",      90000000,  1.5 },
+                { "k5_5k86",      90000000,  1.5 },
+                /* These need a multiplier or A20 interposer. */
+                { "pentium_p54c", 120000000, 2.0 },
+                { "pentium_p54c", 150000000, 2.5 },
+                { "k5_5k86",      105000000, 1.75 },
+                { "cx6x86",       120000000, 2.0 },
+                /* 66 MHz parts, which run at 60 MHz times their multiplier. The
+                   new-core K6-2, K6-III and "+" give CACHE ERROR
+                   (pc9821_cache.c). */
+                { "pentium_p54c", 200000000, 3.0 },
+                { "pentium_p55c", 200000000, 3.0 },
+                { "pentium_p55c", 233333333, 3.5 },
+                { "winchip2a",    233333333, 3.5 },
+                { "mii",          233333333, 3.5 },
+                { "k6_m6",        233333333, 3.5 },
+                { "k6_m7",        233333333, 3.5 },
+                { "k6_2",         333333333, 5.0 },
+                { "k6_2",         366666666, 5.5 },
+                { "k6_2",         400000000, 6.0 },
+                { "k6_2p",        366666666, 5.5 },
+                { "k6_2p",        400000000, 6.0 },
+                { "k6_3",         366666666, 5.5 },
+                { "k6_3p",        366666666, 5.5 }),
+            .board = machine_pc9821an_cpu_board
         },
         .bus_flags = MACHINE_PC98,
         .flags     = MACHINE_VIDEO_FIXED | MACHINE_KEYBOARD | MACHINE_FDC | MACHINE_MOUSE | MACHINE_LPT_PRI | MACHINE_IDE | MACHINE_SOUND | MACHINE_SOUND_FIXED | MACHINE_UART_PRI,
@@ -16614,7 +16691,7 @@ const machine_t machines[] = {
         .vid_device               = &pc9821an_video_device,
         .snd_device               = &pc98_86_internal_device,
         .net_device               = NULL,
-        .ide_device               = &ide_pc9821an_device,
+        .hdc_device               = &ide_pc9821an_device,
         .aliases                  = { "PC-9821AN", "PC98AN", "" }
     },
     /* 430NX */
@@ -16816,7 +16893,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_rz1000_pci_single_channel_device,
+        .hdc_device               = &ide_rz1000_pci_single_channel_device,
         .aliases                  = { "Intel Plato", "Dell Dimension XPS P___", "Ambra DP90 PCI", "" }
     },
     /* EISA and PCI, the PCEB and ESC; AMI 'H' KBC. */
@@ -16914,7 +16991,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_rz1000_pci_device,
+        .hdc_device               = &ide_rz1000_pci_device,
         .aliases                  = { "Siemens-Nixdorf PCD-5T", "Siemens-Nixdorf Primergy 350", "" }
     },
     /* Has unknown KBC firmware. */
@@ -17603,7 +17680,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_opti611_vlb_device,
+        .hdc_device               = &ide_opti611_vlb_device,
         .aliases                  = { "Northgate Computer Systems Elegance Pentium 90", "" }
     },
 
@@ -17804,7 +17881,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd646_device,
+        .hdc_device               = &ide_cmd646_device,
         .aliases                  = { "" }
     },
     /* This uses a VIA VT82C42N KBC, which is a clone of type 'F' with additional commands.
@@ -17854,7 +17931,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_pc87410_device,
+        .hdc_device               = &ide_pc87410_device,
         .aliases                  = { "" }
     },
     /* Has TriGem AMI KBC firmware */
@@ -17903,7 +17980,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd640_pci_device,
+        .hdc_device               = &ide_cmd640_pci_device,
         .aliases                  = { "TriGem GEM4530", "" }
     },
 
@@ -17954,7 +18031,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd640_pci_device,
+        .hdc_device               = &ide_cmd640_pci_device,
         .aliases                  = { "President Technology P54SP4", "" }
     },
     /* This has an AMIKey-2, which is type 'H'. */
@@ -18003,7 +18080,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd640_pci_single_channel_device,
+        .hdc_device               = &ide_cmd640_pci_single_channel_device,
         .aliases                  = { "" }
     },
     /* This machine has a Winbond W83C842 KBC */
@@ -18100,7 +18177,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_w83769f_pci_device,
+        .hdc_device               = &ide_w83769f_pci_device,
         .aliases                  = { "" }
     },
     /* Has AMIKey Z(!) KBC firmware. */
@@ -18149,7 +18226,7 @@ const machine_t machines[] = {
         .vid_device               = &tgui9660_onboard_pci_device,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_um8673f_device,
+        .hdc_device               = &ide_um8673f_device,
         .aliases                  = { "TriGem Torino", "Olivetti BA2199", "Olivetti BA2259", "Olivetti M4-xxx", "" }
     },
 
@@ -18301,7 +18378,7 @@ const machine_t machines[] = {
         .vid_device               = &gd5434_onboard_pci_device,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd640_pci_single_channel_device,
+        .hdc_device               = &ide_cmd640_pci_single_channel_device,
         .aliases                  = { "AST Bravo MS-T", "AST Bravo MS-L", "AST Rattler", "" }
     },
     /* KBC firmware is unknown. No commands outside of the base PS/2 */
@@ -18352,7 +18429,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd640_pci_single_channel_device,
+        .hdc_device               = &ide_cmd640_pci_single_channel_device,
         .aliases                  = { "Micron Diablo", "Micron MBD001013-xx", "" }
     },
     /* This has Phoenix KBC firmware. */
@@ -18402,7 +18479,7 @@ const machine_t machines[] = {
         .vid_device               = &gd5430_onboard_pci_device,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd640_pci_device,
+        .hdc_device               = &ide_cmd640_pci_device,
         .aliases                  = { "Packard Bell Agoura", "Packard Bell Wildcat", "" }
     },
 
@@ -18454,7 +18531,7 @@ const machine_t machines[] = {
         .vid_device               = &s3_trio64_onboard_pci_device,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd640_pci_single_channel_legacy_only_device,
+        .hdc_device               = &ide_cmd640_pci_single_channel_legacy_only_device,
         .aliases                  = { "AT&T Globalyst 630", "NCR 3248", "NCR 3348", "" }
     },
     /* Has a VIA KBC chip */
@@ -18507,7 +18584,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd646_device,
+        .hdc_device               = &ide_cmd646_device,
         .aliases                  = { "" }
     },
 
@@ -20045,7 +20122,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_rz1001_pci_device,
+        .hdc_device               = &ide_rz1001_pci_device,
         .aliases                  = { "Zeos Pantera", "Zeos Wildcat", "" }
     },
 
@@ -21811,7 +21888,9 @@ const machine_t machines[] = {
             .min_voltage = 1900,
             .max_voltage = 2800,
             .min_multi   = 1.5,
-            .max_multi   = 5.5
+            .max_multi   = 5.5,
+            /* CPU_Cx6x86MX would also block the MII. */
+            .block_family = CPU_BLOCK_FAMILY("cx6x86mx")
         },
         .bus_flags = MACHINE_PS2_PCI | MACHINE_BUS_USB,
         .flags     = MACHINE_IDE_DUAL | MACHINE_APM | MACHINE_ACPI | MACHINE_VIDEO | MACHINE_NIC | MACHINE_USB | MACHINE_UART_DUAL,
@@ -23244,7 +23323,8 @@ const machine_t machines[] = {
             .min_voltage = 2000,
             .max_voltage = 2800,
             .min_multi   = 3.0,
-            .max_multi   = 4.5
+            .max_multi   = 4.5,
+            .fits        = cobalt3k_fits
         },
         .bus_flags = (MACHINE_PS2_NOISA & ~(MACHINE_BUS_XT_KBD | MACHINE_BUS_AT_KBD | MACHINE_BUS_PS2_PORTS)) | MACHINE_BUS_USB,
         .flags     = MACHINE_AGP_INTERNAL | MACHINE_IDE_DUAL | MACHINE_SCSI | MACHINE_VIDEO_FIXED | MACHINE_KEYBOARD | MACHINE_NIC_PRI | MACHINE_NIC_SEC | MACHINE_USB | MACHINE_UART_DUAL | MACHINE_UART_TER,
@@ -23293,7 +23373,8 @@ const machine_t machines[] = {
             .min_voltage = 2000,
             .max_voltage = 2800,
             .min_multi   = 3.0,
-            .max_multi   = 4.5
+            .max_multi   = 4.5,
+            .fits        = cobalt3k_fits
         },
         .bus_flags = (MACHINE_PS2_NOISA & ~(MACHINE_BUS_XT_KBD | MACHINE_BUS_AT_KBD | MACHINE_BUS_PS2_PORTS)) | MACHINE_BUS_USB,
         .flags     = MACHINE_AGP_INTERNAL | MACHINE_IDE_DUAL | MACHINE_SCSI | MACHINE_VIDEO_FIXED | MACHINE_KEYBOARD | MACHINE_NIC_PRI | MACHINE_NIC_SEC | MACHINE_USB | MACHINE_UART_DUAL | MACHINE_UART_TER,
@@ -24205,7 +24286,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd646_device,
+        .hdc_device               = &ide_cmd646_device,
         .aliases                  = { "" }
     },
     /* According to tests from real hardware: This has AMI MegaKey KBC firmware on the
@@ -24306,7 +24387,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd646_device,
+        .hdc_device               = &ide_cmd646_device,
         .aliases                  = { "" }
     },
     /* This has a PC87306 with unknown keyboard controller firmware (Phoenix?). */
@@ -24355,7 +24436,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd646_device,
+        .hdc_device               = &ide_cmd646_device,
         .aliases                  = { "" }
     },
 
@@ -26082,7 +26163,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_hpt366_ter_qua_onboard_device,
+        .hdc_device               = &ide_hpt366_ter_qua_onboard_device,
         .aliases                  = { "" }
     },
     /* The second revision of the ABit AB-BE6-II machine has an
@@ -26132,7 +26213,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_hpt370_ter_qua_onboard_device,
+        .hdc_device               = &ide_hpt370_ter_qua_onboard_device,
         .aliases                  = { "" }
     },
     /* Has a Winbond W83977EF Super I/O chip with on-chip KBC with AMIKey-2 KBC
@@ -28177,7 +28258,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_hpt366_ter_qua_onboard_device,
+        .hdc_device               = &ide_hpt366_ter_qua_onboard_device,
         .aliases                  = { "" }
     },
     /* Has a Winbond W83977EF Super I/O chip with on-chip KBC with AMIKey-2 KBC
@@ -28326,7 +28407,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
-        .ide_device               = &ide_cmd648_ter_qua_onboard_device,
+        .hdc_device               = &ide_cmd648_ter_qua_onboard_device,
         .aliases                  = { "" }
     },
     /* Has a National Semiconductor PC87309 Super I/O with on-chip KBC, which has one of these
@@ -29539,15 +29620,15 @@ machine_get_pcmcia_device(int m)
 }
 
 const device_t *
-machine_get_ide_device(int m)
-{
-    return (machines[m].ide_device);
-}
-
-const device_t *
 machine_get_scsi_device(int m)
 {
     return (machines[m].scsi_device);
+}
+
+const device_t *
+machine_get_hdc_device(int m)
+{
+    return (machines[m].hdc_device);
 }
 
 const char *

@@ -56,8 +56,6 @@
 #    define do_mmut_ww(s, a, b)     do_mmutranslate_2386((s) + (a), b, 2, 1)
 #    define do_mmut_wl(s, a, b)     do_mmutranslate_2386((s) + (a), b, 4, 1)
 #else
-extern void writememll_split_words(uint32_t addr, uint32_t val);
-
 /* No test for debug register breakpoints is needed on the fast paths: while
    one is armed no page is entered into the lookup tables, so every access
    takes the slow path, which makes the check (cpu_dr7_update()). */
@@ -117,6 +115,43 @@ extern void writememll_split_words(uint32_t addr, uint32_t val);
             (((s) == 0xFFFFFFFF) ? writememll_nh : writememll_eam)((s) + (a), v);                                            \
         else                                                                                                                \
             *(uint32_t *) (writelookup2[(uint32_t) ((s) + (a)) >> 12] + (uintptr_t) ((s) + (a))) = v
+
+/* Where aligned stores to the len bytes at a, all in one 64-byte chunk, may go
+   directly: the writememw() / writememl() hit, or on a page holding code
+   (page_lookup) a chunk where mem_write_ramw_page() / mem_write_raml_page()
+   would store the data and change no mask: no code in it, and all its bytes
+   dirty (store_full_mask) or the stored ones (store_fast_mask), with no
+   breakpoint armed and no entry held for the page. NULL when the C path is to
+   run. *tracked is set on a page holding code, which writememwl() /
+   writememll() reach: there they clear high_page, and so must the caller. */
+static __inline uint8_t *
+mem_direct_store_ptr(uint32_t a, uint32_t len, int *tracked)
+{
+    const uintptr_t w = writelookup2[a >> 12];
+#    ifndef USE_GDBSTUB
+    const page_t *p;
+    uint32_t      c;
+    uint64_t      bytes;
+#    endif
+
+    *tracked = (w == (uintptr_t) LOOKUP_INV);
+    if (!*tracked)
+        return (uint8_t *) (w + a);
+#    ifndef USE_GDBSTUB
+    p = page_lookup[a >> 12];
+    if (!p || cpu_dr_armed || (mem_held_num && mem_held_write_listed(a >> 12)))
+        return NULL;
+    c = (a >> PAGE_BYTE_MASK_SHIFT) & PAGE_BYTE_MASK_OFFSET_MASK;
+    if (!((p->store_full_mask >> c) & 1)) {
+        bytes = (((uint64_t) 1 << len) - 1) << (a & PAGE_BYTE_MASK_MASK);
+        if (!((p->store_fast_mask >> c) & 1) || ((p->byte_dirty_mask[c] & bytes) != bytes))
+            return NULL;
+    }
+    return &p->mem[a & 0xfff];
+#    else
+    return NULL;
+#    endif
+}
 
 /* With paging off and no debug register breakpoint armed, do_mmutranslate()
    has nothing to do: the _no_mmut accessors only read the addresses it fills
@@ -902,21 +937,6 @@ seteaq(uint64_t v)
         do {                                                                                  \
             if (cpu_mod != 3) {                                                               \
                 CHECK_WRITE_COMMON(cpu_state.ea_seg, cpu_state.eaaddr, cpu_state.eaaddr + 3); \
-                const uint32_t addr = easeg + cpu_state.eaaddr;                               \
-                if (((addr & 0xfff) > 0xffc) && (!!(cr0 >> 31) != !!cpu_old_paging)) {        \
-                    uint32_t phys[4];                                                         \
-                                                                                              \
-                    /* Check both pages before committing the first word of XCHG. */          \
-                    high_page = 0;                                                            \
-                    do_mmutranslate_2386(addr, phys, 2, 1);                                   \
-                    if (!cpu_state.abrt)                                                      \
-                        do_mmutranslate_2386(addr + 2, &phys[2], 2, 1);                       \
-                    if (!cpu_state.abrt)                                                      \
-                        writememwl_no_mmut_2386(addr, phys, v);                               \
-                    if (!cpu_state.abrt)                                                      \
-                        writememwl_no_mmut_2386(addr + 2, &phys[2], v >> 16);                 \
-                    break;                                                                    \
-                }                                                                             \
                 writememwl_2386(easeg + cpu_state.eaaddr, v);                                 \
                 if (!cpu_state.abrt) {                                                        \
                     writememwl_2386(easeg + cpu_state.eaaddr + 2, v >> 16);                   \
@@ -1088,11 +1108,6 @@ seteaq(uint64_t v)
         do {                                                                                  \
             if (cpu_mod != 3) {                                                               \
                 CHECK_WRITE_COMMON(cpu_state.ea_seg, cpu_state.eaaddr, cpu_state.eaaddr + 3); \
-                const uint32_t addr = easeg + cpu_state.eaaddr;                               \
-                if (((addr & 0xfff) > 0xffc) && (cr0 >> 31)) {                                \
-                    writememll_split_words(addr, v);                                          \
-                    break;                                                                    \
-                }                                                                             \
                 if (eal_w)                                                                    \
                     *eal_w = v;                                                               \
                 else {                                                                        \

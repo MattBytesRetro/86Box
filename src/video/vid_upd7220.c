@@ -401,10 +401,8 @@ pattern_at(const upd7220_t *g, unsigned cycle)
 }
 
 static void
-next_pixel(upd7220_t *g, unsigned direction)
+step_dot(upd7220_t *g, unsigned direction, uint16_t p)
 {
-    /* GD also selects the graphics drawing pitch in bitmap display mode. */
-    uint16_t p = effective_pitch(g, true);
     switch (direction & 7) {
         case 0:
             g->ead += p;
@@ -448,6 +446,13 @@ next_pixel(upd7220_t *g, unsigned direction)
             break;
     }
     g->ead &= address_mask(g);
+}
+
+static void
+next_pixel(upd7220_t *g, unsigned direction)
+{
+    /* GD also selects the graphics drawing pitch in bitmap display mode. */
+    step_dot(g, direction, effective_pitch(g, true));
 }
 
 static void
@@ -707,8 +712,7 @@ finish_work(upd7220_t *g)
     reset_figs(g);
 }
 
-/* Complete exactly one memory/DDA cycle. Keep the original figure geometry,
- * pattern phase and final cursor rules while making execution observable. */
+/* Complete exactly one memory/DDA cycle. */
 static void
 figure_step(upd7220_t *g)
 {
@@ -791,28 +795,24 @@ figure_step(upd7220_t *g)
                 break;
             }
         case 8:
-            {
-                unsigned side = g->work_side;
-                uint16_t dist = (side & 1) ? g->figs.d2 : g->figs.d;
-                draw_dot(g, g->work_pattern_index++);
-                if (!(side == 3 && i + 1 == dist))
-                    next_pixel(g, g->figs.dir);
-                if (++g->work_index == dist) {
-                    g->figs.dir   = (g->figs.dir + 2) & 7;
-                    g->work_index = 0;
-                    /* A zero-length side still turns the drawing direction. */
-                    do {
-                        if (++g->work_side == 4) {
-                            finish_work(g);
-                            return;
-                        }
-                        dist = (g->work_side & 1) ? g->figs.d2 : g->figs.d;
-                        if (!dist)
-                            g->figs.dir = (g->figs.dir + 2) & 7;
-                    } while (!dist);
-                }
+            /* The uPD72020 tests for zero after adding D1, even when D
+             * starts at zero. Some sums never reach zero before RESET. */
+            draw_dot(g, g->work_index++);
+            next_pixel(g, g->figs.dir);
+            g->work_error = sext14((uint16_t) (g->work_error + g->figs.d1));
+            if (g->work_error)
+                return;
+
+            /* DC counts the remaining sides. For a closed rectangle
+             * (DC=3, DM=D) the sequence is D, D2, DM, D2. */
+            g->figs.dir = (g->figs.dir + 2) & 7;
+            if (!g->figs.dc) {
+                finish_work(g);
                 return;
             }
+            g->work_error = sext14((g->figs.dc & 1) ? g->figs.d2 : g->figs.dm);
+            g->figs.dc--;
+            return;
         default:
             finish_work(g);
             return;
@@ -824,23 +824,13 @@ figure_step(upd7220_t *g)
 static void
 start_figure(upd7220_t *g, unsigned kind)
 {
-    g->work_index = g->work_row = g->work_side = 0;
-    g->work_pattern_index                      = 0;
-    g->work_dir                                = g->figs.dir & 7;
-    g->work_error                              = sext14(g->figs.d);
-    g->work_arc_d1                             = g->figs.d1;
-    g->work_arc_d2                             = g->figs.d2;
-    if (kind == WORK_FIGD && g->figs.type == 8) {
-        while (g->work_side < 4 && !(g->work_side & 1 ? g->figs.d2 : g->figs.d)) {
-            g->work_side++;
-            g->figs.dir = (g->figs.dir + 2) & 7;
-        }
-        if (g->work_side == 4) {
-            finish_work(g);
-            return;
-        }
-    }
-    g->work_kind = (uint8_t) kind;
+    g->work_index  = 0;
+    g->work_row    = 0;
+    g->work_dir    = g->figs.dir & 7;
+    g->work_error  = sext14(g->figs.d);
+    g->work_arc_d1 = g->figs.d1;
+    g->work_arc_d2 = g->figs.d2;
+    g->work_kind   = (uint8_t) kind;
     g->sr |= UPD7220_SR_DRAW;
 }
 
@@ -856,6 +846,17 @@ queue_word_for_read(upd7220_t *g, uint16_t value, unsigned type)
 }
 
 static void
+next_rdat_address(upd7220_t *g)
+{
+    /* On the EC 1834 COL, graphics word reads advance the dot mask.
+     * Keep the transfer pitch even when GD halves the drawing pitch. */
+    if (g->model != upd72020 && g->transfer_type == 0 && (g->mode & 0x22) == 0x02)
+        step_dot(g, g->figs.dir, effective_pitch(g, false));
+    else
+        next_word(g, g->figs.dir);
+}
+
+static void
 rdat_fill(upd7220_t *g)
 {
     unsigned type = g->transfer_type;
@@ -863,7 +864,7 @@ rdat_fill(upd7220_t *g)
         queue_word_for_read(g, read_vram_type(g, type), type);
         g->transfer_words_left--;
         if (g->transfer_words_left)
-            next_word(g, g->figs.dir);
+            next_rdat_address(g);
     }
     fifo_status(g);
 }
@@ -871,9 +872,10 @@ rdat_fill(upd7220_t *g)
 static void
 start_read_transfer(upd7220_t *g)
 {
+    /* RDAT takes DC words or bytes. WDAT writes its first value DC + 1 times. */
     g->transfer_type       = (uint8_t) ((g->cr >> 3) & 3);
     g->bitmap_mod          = (uint8_t) (g->cr & 3);
-    g->transfer_words_left = (uint32_t) g->figs.dc + 1;
+    g->transfer_words_left = g->figs.dc;
     fifo_direction(g, FIFO_READ);
 }
 

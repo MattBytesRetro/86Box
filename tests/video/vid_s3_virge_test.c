@@ -38,9 +38,11 @@
 #define VRAM_SIZE (4 << 20)
 
 double      cpuclock = 233333333.0;
+uint64_t    tsc;
 double      pci_timing = 0.0;
 uint32_t   *video_15to32, *video_16to32;
 int         xga_active;
+static uint8_t i2c_scl = 1, i2c_sda = 1, i2c_slave_sda = 1;
 cpu_state_t cpu_state;
 
 static virge_t      virge;
@@ -92,9 +94,9 @@ philips_tuner_t *philips_tuner_init(void *bus, uint8_t addr, philips_tuner_model
 void philips_tuner_close(philips_tuner_t *tuner) { (void) tuner; }
 void philips_tuner_reset(philips_tuner_t *tuner) { (void) tuner; }
 bool philips_tuner_select(const philips_tuner_t *tuner, bool rf) { (void) tuner; (void) rf; return true; }
-uint8_t i2c_gpio_get_scl(void *dev_handle) { abort(); }
-uint8_t i2c_gpio_get_sda(void *dev_handle) { abort(); }
-void i2c_gpio_set(void *dev_handle, uint8_t scl, uint8_t sda) { abort(); }
+uint8_t i2c_gpio_get_scl(void *dev_handle) { return i2c_scl; }
+uint8_t i2c_gpio_get_sda(void *dev_handle) { return i2c_sda && i2c_slave_sda; }
+void i2c_gpio_set(void *dev_handle, uint8_t scl, uint8_t sda) { i2c_scl = scl; i2c_sda = sda; }
 int rom_present(const char *fn) { abort(); }
 uint8_t svga_in(uint16_t addr, void *priv) { return 0x01; } /* 3C3h of a card without the enable */
 uint8_t svga_read_linear(uint32_t addr, void *priv) { abort(); }
@@ -142,8 +144,29 @@ void svga_render_32bpp_highres(svga_t *svga) { abort(); }
 void pci_irq(uint8_t slot, uint8_t pci_int, int level, int set, uint8_t *irq_state) { }
 void thread_set_event(event_t *arg) { }
 void thread_reset_event(event_t *arg) { }
-int thread_wait_event(event_t *arg, int timeout) { abort(); }
+int thread_wait_event(event_t *arg, int timeout);
 // clang-format on
+
+static uint8_t events[3]; /* Only their addresses are used. */
+
+/* Waiting for one of the threads runs it, until it would sleep. */
+int
+thread_wait_event(event_t *arg, UNUSED(int timeout))
+{
+    int blocked = 0;
+
+    if (arg == virge.wake_fifo_thread)
+        virge.fifo_thread_run = 0; /* Its loop ends after this round. */
+    else if (arg == virge.fifo_not_full_event) {
+        virge.fifo_thread_run = 1;
+        fifo_thread(&virge);
+    } else if (arg == virge.not_full_event)
+        s3d_lane_run(&virge, 0, &blocked);
+    else
+        abort();
+
+    return 0;
+}
 
 /* The number of handlers on each port, as io.c keeps them: a removal takes one. */
 static int io_handlers[0x10000];
@@ -181,7 +204,10 @@ svga_out(uint16_t addr, uint8_t val, void *priv)
     dac_writes += (addr >= 0x3c6) && (addr <= 0x3c9);
     attr_writes += (addr == 0x3c0) || (addr == 0x3c1);
 
-    if (addr == 0x3ce)
+    /* 3C2h is the miscout, as in the real svga_out(); the DCLK / 2 test writes it. */
+    if (addr == 0x3c2)
+        svga->miscout = val;
+    else if (addr == 0x3ce)
         svga->gdcaddr = val;
     else if (addr == 0x3cf) {
         if (((svga->gdcaddr & 15) == 6) && ((svga->gdcreg[6] ^ val) & 0x0c)) {
@@ -217,6 +243,10 @@ reset_engine(int chip)
     virge.svga.monitor      = &monitor;
     own_mode                = 0;
     uv_8bits                = 0;
+
+    virge.wake_fifo_thread    = &events[0];
+    virge.fifo_not_full_event = &events[1];
+    virge.not_full_event      = &events[2];
 }
 
 /* A doubleword write to the new MMIO window, and what the FIFO and render threads do with it. */
@@ -673,6 +703,246 @@ test_lpb_new_hdecim(void)
     }
 }
 
+/* MM8504 bit 13, as a program polls it */
+static int
+engine_idle(void)
+{
+    return !!(s3_virge_mmio_read_l(0x8504, &virge) & (1 << 13));
+}
+
+/* An 8 bpp BitBLT of 8x4 pixels at (0, 0) that takes its source from the CPU: 2 doublewords a line. */
+static void
+host_blit_start(void)
+{
+    write_reg(0xa4d8, 0);               /* DEST_BASE */
+    write_reg(0xa4e4, (64 << 16) | 64); /* Strides */
+    write_reg(0xa500, CMD_SET_COMMAND_BITBLT | CMD_SET_AE | CMD_SET_DE | CMD_SET_IDS | CMD_SET_ITA_DWORD | CMD_SET_XP | CMD_SET_YP | (0xcc << 17));
+    write_reg(0xa504, (7 << 16) | 4); /* Width - 1, height */
+    write_reg(0xa50c, 0);             /* Starts it */
+}
+
+/* MM8504 bit 13 stays 0 until a BitBLT has all of its image data. */
+static void
+test_host_data_busy(void)
+{
+    for (size_t c = 0; c < NUM_CHIPS; c++) {
+        int ok;
+
+        reset_engine(chips[c].chip);
+        ok = engine_idle();
+        host_blit_start();
+        for (int i = 0; i < 8; i++) {
+            ok &= !engine_idle();
+            /* The byte and the word show the same, with 16 slots free. */
+            ok &= (s3_virge_mmio_read(0x8505, &virge) & 0x3f) == 0x10;
+            ok &= (s3_virge_mmio_read_w(0x8504, &virge) & 0x3f00) == 0x1000;
+            write_reg(0x0000, 0x11111111u * (i + 1));
+        }
+        ok &= engine_idle() && (vram[0] == 0x11) && (vram[(3 * 64) + 7] == 0x88);
+
+        /* Another command ends the wait. */
+        host_blit_start();
+        write_reg(0xa500, CMD_SET_COMMAND_RECTFILL | CMD_SET_AE | CMD_SET_DE | CMD_SET_XP | CMD_SET_YP | (0xf0 << 17));
+        write_reg(0xa50c, 0);
+        ok &= engine_idle();
+        report("busy", "host data", chips[c].name, ok);
+    }
+}
+
+static void
+reset_mm8504_l(void)
+{
+    s3_virge_mmio_write_l(0x8504, 0x807f, &virge);
+}
+
+static void
+reset_mm8504_w(void)
+{
+    s3_virge_mmio_write_w(0x8504, 0x807f, &virge);
+}
+
+static void
+reset_mm8504_b(void)
+{
+    s3_virge_mmio_write(0x8505, 0x80, &virge);
+}
+
+static void
+reset_cr66(void)
+{
+    virge.svga.miscout    = 0x01;
+    virge.svga.crtc[0x39] = 0xa5;
+    s3_virge_out(0x3d4, 0x66, &virge);
+    s3_virge_out(0x3d5, 0x03, &virge);
+    s3_virge_out(0x3d5, 0x01, &virge);
+}
+
+/* MM8504 bits 15-14 = 10b and CR66 bit 1 stop the command and drop the queue (DB019-B pp. 18-25 and 22-4). The
+   next command draws. */
+static void
+test_engine_reset(void)
+{
+    static const struct {
+        const char *name;
+        void (*reset)(void);
+    } ways[] = {
+        { "MM8504 dword", reset_mm8504_l },
+        { "MM8504 word",  reset_mm8504_w },
+        { "MM8504 byte",  reset_mm8504_b },
+        { "CR66",         reset_cr66     }
+    };
+
+    for (size_t w = 0; w < (sizeof(ways) / sizeof(ways[0])); w++) {
+        for (size_t c = 0; c < NUM_CHIPS; c++) {
+            int ok;
+
+            if (chips[c].chip == S3_TRIO3D2X)
+                continue;
+
+            /* In the middle of the image data */
+            reset_engine(chips[c].chip);
+            host_blit_start();
+            write_reg(0x0000, 0x11111111);
+            ways[w].reset();
+            ok = engine_idle();
+            write_reg(0x0000, 0x22222222);
+            ok &= (vram[0] == 0x11) && (vram[4] == 0x00) && (vram[64] == 0x00);
+
+            /* With a rectangle fill still in the queue */
+            s3_virge_queue(&virge, 0xa4f4, 0x33, FIFO_WRITE_DWORD);
+            s3_virge_queue(&virge, 0xa500, CMD_SET_COMMAND_RECTFILL | CMD_SET_AE | CMD_SET_DE | CMD_SET_XP | CMD_SET_YP | (0xf0 << 17), FIFO_WRITE_DWORD);
+            s3_virge_queue(&virge, 0xa50c, 100 << 16, FIFO_WRITE_DWORD);
+            ok &= !engine_idle();
+            ways[w].reset();
+            ok &= engine_idle() && (vram[100] == 0x00);
+
+            /* Enabled again */
+            s3_virge_mmio_write_l(0x8504, 0x407f, &virge);
+            host_blit_start();
+            for (int i = 0; i < 8; i++)
+                write_reg(0x0000, 0x44444444);
+            ok &= engine_idle() && (vram[0] == 0x44) && (vram[(3 * 64) + 7] == 0x44);
+            report("reset", ways[w].name, chips[c].name, ok);
+        }
+    }
+}
+
+static void
+seq_w(uint8_t reg, uint8_t val)
+{
+    virge.svga.seqaddr = reg;
+    s3_virge_out(0x3c5, val, &virge);
+}
+
+static uint8_t
+seq_r(uint8_t reg)
+{
+    virge.svga.seqaddr = reg;
+    return s3_virge_in(0x3c5, &virge);
+}
+
+/* The dot clock in kHz */
+static int
+timing_clock(void)
+{
+    virge.svga.clock = (cpuclock * (double) (1ULL << 32)) / 25175000.0; /* What svga_recalctimings() starts with */
+    s3_virge_recalctimings(&virge.svga);
+
+    return (int) (((cpuclock * (double) (1ULL << 32)) / virge.svga.clock / 1000.0) + 0.5);
+}
+
+/* Let the clock test counter run on DCLK or MCLK for 100 us. */
+static int
+clock_count(int mclk)
+{
+    const uint8_t sel = mclk ? 0x08 : 0x00;
+
+    seq_w(0x14, 0x10 | sel);
+    seq_w(0x14, 0x04 | sel);
+    tsc += (uint64_t) (cpuclock / 10000.0);
+    seq_w(0x14, sel);
+    tsc += (uint64_t) (cpuclock / 10000.0); /* Stopped */
+
+    return (seq_r(0x16) << 8) | seq_r(0x17);
+}
+
+/* The PLLs run on what was loaded into them, not on what SR10-SR13 hold (DB019-B 9.2 and pp. 17-4 to 17-9). */
+static void
+test_clock_load(void)
+{
+    for (size_t c = 0; c < NUM_CHIPS; c++) {
+        /* The VX and the GX2 have the VGA clocks in registers of their own. */
+        const int own = (chips[c].chip == S3_VIRGEVX) || (chips[c].chip == S3_VIRGEGX2);
+        int       ok  = 1;
+
+        if (chips[c].chip == S3_TRIO3D2X)
+            continue;
+        reset_engine(chips[c].chip);
+        virge.svga.priv          = &virge;
+        virge.svga.bpp           = 8;
+        virge.svga.crtc[0x3a]    = 0x10;
+        virge.svga.seqregs[0x08] = 0x06;
+        s3_clkgen_init(&virge.clkgen, virge.svga.seqregs);
+
+        /* Power-on, SR15 = 00h: nothing loads. SR12 and SR13 = 40.09 MHz. */
+        ok &= timing_clock() == 25175;
+        s3_virge_out(0x3c2, 0x0f, &virge);
+        seq_w(0x12, (chips[c].chip == S3_VIRGEGX2) ? 0x82 : 0x42);
+        seq_w(0x13, 0x2b);
+        ok &= timing_clock() == 25175;
+        /* Bit 1 loads DCLK, and keeps doing so. */
+        seq_w(0x15, 0x02);
+        ok &= timing_clock() == 40270;
+        seq_w(0x13, 0x28);
+        ok &= timing_clock() == 37585;
+        seq_w(0x15, 0x00);
+        seq_w(0x13, 0x2b);
+        ok &= timing_clock() == 37585;
+        /* A 1 and a 0 in bit 5 load it once. */
+        seq_w(0x15, 0x20);
+        seq_w(0x15, 0x00);
+        ok &= timing_clock() == 40270;
+        report("clocks", "SR15 loads DCLK", chips[c].name, ok);
+
+        /* 3C2h bits 3-2 = 00b and 01b bring their own values. */
+        seq_w(0x15, 0x02);
+        s3_virge_out(0x3c2, 0x07, &virge);
+        ok = timing_clock() == 28322;
+        s3_virge_out(0x3c2, 0x0f, &virge);
+        ok &= timing_clock() == (own ? 40270 : 28311);
+        s3_virge_out(0x3c2, 0x03, &virge);
+        ok &= timing_clock() == 25175;
+        ok &= (seq_r(0x13) == (own ? 0x2b : 0x28));
+        /* Without SR15 bit 1 the clock stays, but the VX and the GX2 only switch between registers. */
+        seq_w(0x15, 0x00);
+        s3_virge_out(0x3c2, 0x07, &virge);
+        ok &= timing_clock() == (own ? 28322 : 25175);
+        /* Bit 5 loads SR12 and SR13 once 3C2h selects them. */
+        seq_w(0x12, (chips[c].chip == S3_VIRGEGX2) ? 0x82 : 0x42);
+        seq_w(0x13, 0x2b);
+        seq_w(0x15, 0x20);
+        seq_w(0x15, 0x00);
+        ok &= timing_clock() == 28322;
+        s3_virge_out(0x3c2, 0x0f, &virge);
+        ok &= timing_clock() == 40270;
+        report("clocks", "3C2h selects DCLK", chips[c].name, ok);
+
+        /* The clock test counter shows both (9.4). */
+        ok = abs(clock_count(0) - 4027) <= 3;
+        ok &= abs(clock_count(1) - 4500) <= 3;
+        seq_w(0x10, 0x22);
+        seq_w(0x11, 0x20); /* 60.85 MHz */
+        ok &= abs(clock_count(1) - 4500) <= 3;
+        seq_w(0x15, 0x01);
+        seq_w(0x15, 0x00);
+        ok &= abs(clock_count(1) - 6085) <= 3;
+        ok &= abs(clock_count(0) - 4027) <= 3;
+        seq_w(0x14, 0x10);
+        ok &= (seq_r(0x16) == 0) && (seq_r(0x17) == 0);
+        report("clocks", "SR15 loads MCLK, clock test counter", chips[c].name, ok);
+    }
+}
+
 static void
 crtc_w(uint8_t reg, uint8_t val)
 {
@@ -1027,6 +1297,135 @@ test_enhanced_256(void)
     }
 }
 
+/* The dot clock in kHz, with DCLK at 40.27 MHz (SR12 = 42h, SR13 = 2Bh) */
+static int
+dot_clock(uint8_t miscout, uint8_t sr15, uint8_t sr18)
+{
+    virge.svga.priv          = &virge;
+    virge.svga.clock         = (cpuclock * (double) (1ULL << 32)) / 25175000.0; /* What svga_recalctimings() starts with */
+    virge.svga.bpp           = 8;
+    virge.svga.crtc[0x3a]    = 0x10;
+    virge.svga.seqregs[0x08] = 0x06;
+    s3_virge_out(0x3c2, miscout, &virge);
+    seq_w(0x12, 0x42);
+    seq_w(0x13, 0x2b);
+    seq_w(0x15, sr15);
+    seq_w(0x18, sr18);
+    s3_virge_recalctimings(&virge.svga);
+
+    return (int) (((cpuclock * (double) (1ULL << 32)) / virge.svga.clock / 1000.0) + 0.5);
+}
+
+/* SR15 bit 4 halves the pixel rate, but not in the clock-doubled mode (DB019-B p. 17-9 and 9.3). */
+static void
+test_dclk_div2(void)
+{
+    for (size_t c = 0; c < NUM_CHIPS; c++) {
+        const int div = (chips[c].chip == S3_TRIO3D2X) ? 1 : 2;
+        int       full;
+        int       ok;
+
+        reset_engine(chips[c].chip);
+        full = dot_clock(0x0f, 0x02, 0x00);
+        ok   = full > 25175;
+        ok &= abs((dot_clock(0x0f, 0x12, 0x00) * div) - full) <= 1;
+        ok &= dot_clock(0x0f, 0x12, 0x80) == dot_clock(0x0f, 0x02, 0x80);
+        /* As in vid_s3.c, not with the fixed VGA clocks */
+        ok &= dot_clock(0x03, 0x12, 0x00) == 25175;
+        report("SR15", "DCLK / 2", chips[c].name, ok);
+    }
+}
+
+/* The strapping registers take writes only with CR39 = A5h (DB019-B pp. 18-7 to 18-9, 18-26 and 18-29). */
+static void
+test_strapping_locks(void)
+{
+    static const uint8_t regs[] = { 0x36, 0x37, 0x68, 0x6f };
+
+    for (size_t c = 0; c < NUM_CHIPS; c++) {
+        int ok = 1;
+
+        for (size_t i = 0; i < sizeof(regs); i++) {
+            /* Bits 1-0 of CR36, the bus type, are read only, but not on the GX2. */
+            const uint8_t ro     = ((regs[i] == 0x36) && (chips[c].chip < S3_VIRGEGX2)) ? 0x03 : 0x00;
+            const int     locked = (regs[i] == 0x36) || (chips[c].chip != S3_TRIO3D2X);
+            uint8_t      *reg    = &virge.svga.crtc[regs[i]];
+
+            reset_vga(chips[c].chip);
+            *reg = 0x12;
+            crtc_w(0x39, 0xa0);
+            crtc_w(regs[i], 0x65);
+            ok &= *reg == (locked ? 0x12 : 0x65);
+            crtc_w(0x39, 0xa5);
+            crtc_w(regs[i], 0x65);
+            ok &= *reg == ((0x65 & ~ro) | (0x12 & ro));
+        }
+        report("locks", "strapping registers", chips[c].name, ok);
+    }
+}
+
+/* CR5C reads back as written (DB019-B p. 18-22), apart from the serial lines that some boards have on bits 4 and 6. */
+static void
+test_cr5c_readback(void)
+{
+    static const uint8_t values[] = { 0x00, 0x01, 0x43, 0x5f, 0x2a, 0x8c };
+
+    for (size_t c = 0; c < NUM_CHIPS; c++) {
+        int ok = 1;
+
+        reset_engine(chips[c].chip);
+        virge.svga.miscout    = 0x05;
+        virge.svga.crtc[0x39] = 0xa5;
+        virge.svga.crtcreg    = 0x5c;
+        i2c_slave_sda         = 1;
+        for (size_t i = 0; i < sizeof(values); i++) {
+            s3_virge_out(0x3d5, values[i], &virge);
+            ok &= s3_virge_in(0x3d5, &virge) == values[i];
+        }
+        s3_virge_out(0x3d5, 0xc3, &virge); /* SCL high, SDA low */
+        s3_virge_out(0x3d5, 0xf3, &virge);
+        ok &= s3_virge_in(0x3d5, &virge) == 0xe3;
+        report("CR5C", "readback", chips[c].name, ok);
+    }
+}
+
+/* Bits 2 and 3 of the serial port show the pins, also while bit 4 = 0 keeps bits 0 and 1 off them (MMFF20 in
+   DB019-B). */
+static void
+test_serial_port(void)
+{
+    static const struct {
+        uint8_t write;
+        uint8_t slave_sda;
+        uint8_t read;
+        uint8_t lines; /* SCL in bit 0 and SDA in bit 1 */
+    } steps[] = {
+        { 0x00, 1, 0x0c, 0x03 }, /* Power-on: free lines are high */
+        { 0x03, 1, 0x0f, 0x03 },
+        { 0x10, 1, 0x10, 0x00 }, /* Enabled, both low */
+        { 0x11, 1, 0x15, 0x01 },
+        { 0x13, 1, 0x1f, 0x03 },
+        { 0x13, 0, 0x17, 0x03 }, /* A device pulls SDA low */
+        { 0x10, 1, 0x10, 0x00 },
+        { 0x00, 1, 0x0c, 0x03 }, /* Disabled: both lines go high again */
+        { 0x00, 0, 0x04, 0x03 }
+    };
+
+    for (size_t c = 0; c < NUM_CHIPS; c++) {
+        int ok = 1;
+
+        reset_engine(chips[c].chip);
+        i2c_scl = i2c_sda = 1;
+        for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+            s3_virge_mmio_write(0xff20, steps[i].write, &virge);
+            i2c_slave_sda = steps[i].slave_sda;
+            ok &= s3_virge_mmio_read(0xff20, &virge) == steps[i].read;
+            ok &= (i2c_scl | (i2c_sda << 1)) == steps[i].lines;
+        }
+        report("MMFF20", "serial port pins", chips[c].name, ok);
+    }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1039,12 +1438,19 @@ main(int argc, char **argv)
     test_own_mode_log_d();
     test_lpb_new_hdecim();
     test_enhanced_256();
+    test_host_data_busy();
+    test_engine_reset();
+    test_clock_load();
     test_timing_locks();
     test_cr33_locks();
     test_bank_enable();
     test_display_start();
     test_vga_window();
     test_vga_enable();
+    test_dclk_div2();
+    test_strapping_locks();
+    test_cr5c_readback();
+    test_serial_port();
 
     if (failures)
         printf("%d failed\n", failures);

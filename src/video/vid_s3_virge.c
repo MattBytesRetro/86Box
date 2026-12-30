@@ -45,6 +45,7 @@
 #include <86box/vid_philips_tuner.h>
 #include <86box/vid_saa7110.h>
 #include <86box/vid_s3_scenic_mx2.h>
+#include <86box/vid_s3_clkgen.h>
 
 #ifdef MIN
     #undef MIN
@@ -425,12 +426,7 @@ typedef struct virge_t {
     int      ovl_k;    /* output lines since the last source line step */
     int      ovl_sy;   /* source line */
 
-    struct {
-        int n;
-        int r;
-        int m;
-        double freq;
-    } clock;
+    s3_clkgen_t clkgen;
 
     fifo_entry_t fifo[FIFO_SIZE];
     /* The FIFO thread writes fifo_read_idx once per entry and the emulation
@@ -453,6 +449,8 @@ typedef struct virge_t {
     event_t  *fifo_not_full_event;
 
     ATOMIC_INT   virge_busy;
+    ATOMIC_INT   engine_reset;   /* Set by the CPU thread, cleared by the FIFO thread when it is done */
+    ATOMIC_INT   host_data_wait; /* The running BitBLT still needs image data from the CPU */
     ATOMIC_UINT  irq_pending;
 
     uint32_t mem_port[4]; /* MM8200, MM8204, MM8208 and MM820C */
@@ -538,6 +536,14 @@ s3d_engine_busy(virge_t *virge)
     /* The lanes were looked at one after another, so this only was a moment
        of rest if nothing got queued meanwhile. */
     return atomic_load(&render->write_idx) != write_idx;
+}
+
+/* MM8504 bit 13. A BitBLT that waits for image data is not finished, as on the Trio64V+ (9AE8h bit 9).
+   Only for the status: CPU accesses to video memory must not wait for such a command. */
+static __inline int
+s3_virge_status_busy(virge_t *virge)
+{
+    return virge->virge_busy || !FIFO_EMPTY || virge->host_data_wait || s3d_engine_busy(virge);
 }
 
 /* the Local Peripheral Bus (ViRGE data book DB019-B, section 11 and
@@ -651,6 +657,7 @@ static void     s3_virge_mmio_write_w(uint32_t addr, uint16_t val, void *priv);
 static void     s3_virge_mmio_write_l(uint32_t addr, uint32_t val, void *priv);
 
 static void s3_virge_queue(virge_t *virge, uint32_t addr, uint32_t val, uint32_t type);
+static void s3_virge_engine_reset(virge_t *virge);
 
 enum {
     CMD_SET_AE = 1,
@@ -756,9 +763,12 @@ s3_virge_update_irq_timer(void *priv)
 static void
 s3_virge_serialport_ddc_write(virge_t *virge, uint8_t *reg, uint8_t val)
 {
+    /* Bit 4 = 0 leaves both lines alone, and they go high. */
+    if (val & 0x10)
+        i2c_gpio_set(virge->i2c, !!(val & SERIAL_PORT_SCW), !!(val & SERIAL_PORT_SDW));
+    else if (*reg & 0x10)
+        i2c_gpio_set(virge->i2c, 1, 1);
     *reg = val & ~(SERIAL_PORT_SCR | SERIAL_PORT_SDR);
-    if (*reg & 0x10)
-        i2c_gpio_set(virge->i2c, !!(*reg & SERIAL_PORT_SCW), !!(*reg & SERIAL_PORT_SDW));
 }
 
 static uint8_t
@@ -766,13 +776,12 @@ s3_virge_serialport_ddc_read(virge_t *virge, uint8_t reg)
 {
     uint8_t temp;
 
+    /* Bits 2 and 3 are the state of the pins, whether bit 4 lets this register drive them or not. */
     temp = reg;
-    if (reg & 0x10) {
-        if (i2c_gpio_get_scl(virge->i2c) && (reg & SERIAL_PORT_SCW))
-            temp |= SERIAL_PORT_SCR;
-        if (i2c_gpio_get_sda(virge->i2c) && (reg & SERIAL_PORT_SDW))
-            temp |= SERIAL_PORT_SDR;
-    }
+    if (i2c_gpio_get_scl(virge->i2c) && (!(reg & 0x10) || (reg & SERIAL_PORT_SCW)))
+        temp |= SERIAL_PORT_SCR;
+    if (i2c_gpio_get_sda(virge->i2c) && (!(reg & 0x10) || (reg & SERIAL_PORT_SDW)))
+        temp |= SERIAL_PORT_SDR;
     return temp;
 }
 
@@ -871,6 +880,53 @@ s3_virge_update_bank(virge_t *virge, int chain4)
         svga->write_bank = svga->read_bank = virge->bank << 14;
 }
 
+static double
+s3_virge_pll(int n, int r, int m)
+{
+    return (((double) m + 2) / (((double) n + 2) * (double) (1 << r))) * 14318184.0;
+}
+
+/* The clock that SR12 and SR13 give. */
+static double
+s3_virge_dclk_pll(const virge_t *virge)
+{
+    const uint8_t *seqregs = virge->svga.seqregs;
+    int            r;
+
+    if (virge->chip >= S3_VIRGEGX2)
+        r = ((seqregs[0x12] >> 6) & 0x03) | ((seqregs[0x29] & 0x01) << 2);
+    else if ((virge->chip == S3_VIRGEVX) || (virge->chip == S3_VIRGEDX))
+        r = (seqregs[0x12] >> 5) & 0x07;
+    else
+        r = (seqregs[0x12] >> 5) & 0x03;
+
+    return s3_virge_pll(seqregs[0x12] & 0x1f, r, seqregs[0x13] & 0x7f);
+}
+
+/* The VX and the GX2 take the 25.175 and 28.322 MHz clocks from SR22-SR25 (not emulated: the clocks are fixed
+   here), so 3C2h leaves SR12 and SR13 alone. */
+static int
+s3_virge_has_vga_clock_regs(const virge_t *virge)
+{
+    return (virge->chip == S3_VIRGEVX) || (virge->chip == S3_VIRGEGX2);
+}
+
+/* SR10-SR15, SR29 or 3C2h was written: load the PLLs if that asks for it. No book for the Trio3D/2X, whose clock
+   follows SR12 and SR13 directly in s3_virge_recalctimings(). */
+static void
+s3_virge_load_clocks(virge_t *virge, uint8_t miscout)
+{
+    const uint8_t *seqregs = virge->svga.seqregs;
+    const int      clk_sel = (miscout >> 2) & 3;
+
+    if (virge->chip == S3_TRIO3D2X)
+        return;
+
+    s3_clkgen_load(&virge->clkgen, seqregs, (clk_sel == 2) ? 0 : clk_sel, s3_virge_dclk_pll(virge),
+                   s3_virge_pll(seqregs[0x10] & 0x1f, (seqregs[0x10] >> 5) & 0x03, seqregs[0x11] & 0x7f),
+                   s3_virge_has_vga_clock_regs(virge));
+}
+
 /* Decode the I/O ports as PCI COMMAND bit 0 and 3C3h select. With the VGA disabled, 3C3h stays decoded so that it
    can be enabled again. The serial port is not a VGA port and has only its own enable. */
 static void
@@ -909,6 +965,12 @@ s3_virge_out(uint16_t addr, uint8_t val, void *priv)
         addr ^= 0x60;
 
     switch (addr) {
+        case 0x3c2:
+            if ((virge->chip != S3_TRIO3D2X) && !s3_virge_has_vga_clock_regs(virge))
+                s3_clkgen_fixed_values(svga->seqregs, (val >> 2) & 3);
+            s3_virge_load_clocks(virge, val);
+            break;
+
         case 0x3c0:
         case 0x3c1:
             /* CR33 bit 6 (LOCK PLTW) locks the palette, AR00-AR0F. A locked write still toggles the flip-flop. */
@@ -932,7 +994,10 @@ s3_virge_out(uint16_t addr, uint8_t val, void *priv)
             if ((svga->seqaddr >= 0x09) && ((svga->seqregs[0x08] & 0x0f) != 0x06) && (virge->chip != S3_TRIO3D2X))
                 return;
             if (svga->seqaddr >= 0x10) {
+                s3_clkgen_count(&virge->clkgen, svga->seqregs);
                 svga->seqregs[svga->seqaddr] = val;
+                if ((svga->seqaddr <= 0x15) || (svga->seqaddr == 0x29))
+                    s3_virge_load_clocks(virge, svga->miscout);
                 svga_recalctimings(svga);
                 return;
             }
@@ -986,6 +1051,12 @@ s3_virge_out(uint16_t addr, uint8_t val, void *priv)
                 return;
             if ((svga->crtcreg == 0x36) && (svga->crtc[0x39] != 0xa5))
                 return;
+            /* The same lock is on the other strapping registers. There is no book of the Trio3D/2X. */
+            if (((svga->crtcreg == 0x37) || (svga->crtcreg == 0x68) || (svga->crtcreg == 0x6f)) && (svga->crtc[0x39] != 0xa5) && (virge->chip != S3_TRIO3D2X))
+                return;
+            /* The bus type is read only, but the ViRGE/GX2 has other bits there. */
+            if ((svga->crtcreg == 0x36) && (virge->chip < S3_VIRGEGX2))
+                val = (val & 0xfc) | (svga->crtc[0x36] & 0x03);
 
             old                       = svga->crtc[svga->crtcreg];
             lock                      = s3_virge_crtc_lock(virge, svga->crtcreg);
@@ -1093,6 +1164,11 @@ s3_virge_out(uint16_t addr, uint8_t val, void *priv)
                         i2c_gpio_set(virge->i2c, !!(val & 0x40), !!(val & 0x10));
                     break;
 
+                case 0x66:
+                    if (val & ~old & 0x02)
+                        s3_virge_engine_reset(virge);
+                    break;
+
                 case 0x67:
                     switch (val >> 4) {
                         case 0x02:
@@ -1186,7 +1262,9 @@ s3_virge_in(uint16_t addr, void *priv)
             break;
 
         case 0x3c5:
-            if (svga->seqaddr >= 8)
+            if (((svga->seqaddr == 0x16) || (svga->seqaddr == 0x17)) && (virge->chip != S3_TRIO3D2X))
+                ret = s3_clkgen_count_read(&virge->clkgen, svga->seqregs, svga->seqaddr);
+            else if (svga->seqaddr >= 8)
                 ret = svga->seqregs[svga->seqaddr];
             else if (svga->seqaddr <= 4)
                 ret = svga_in(addr, svga);
@@ -1220,12 +1298,9 @@ s3_virge_in(uint16_t addr, void *priv)
                     ret                      = svga->crtc[0x45];
                     break;
                 case 0x5c: /* General Output Port Register */
-                    ret = svga->crtc[svga->crtcreg] & 0xa0;
-                    if (((svga->miscout >> 2) & 3) == 3)
-                        ret |= svga->crtc[0x42] & 0x0f;
-                    else
-                        ret |= ((svga->miscout >> 2) & 3);
+                    ret = svga->crtc[0x5c];
                     if ((ret & 0xa0) == 0xa0) {
+                        ret &= ~0x50;
                         if ((svga->crtc[0x5c] & 0x40) && i2c_gpio_get_scl(virge->i2c))
                             ret |= 0x40;
                         if ((svga->crtc[0x5c] & 0x10) && i2c_gpio_get_sda(virge->i2c))
@@ -1285,6 +1360,17 @@ s3_virge_pri_stretch(const virge_t *virge)
 }
 
 static void s3_virge_render_pri_stretch(svga_t *svga);
+
+/* SR15 bit 4 divides DCLK by 2, which halves the pixel rate. In the clock-doubled 8-bit mode (SR18 bit 7 set),
+   DCLK / 2 is VCLK and the undivided DCLK clocks the pixels out, so the pixel rate stays at DCLK. The same as
+   s3_dclk_div2() in vid_s3.c. There is no book of the Trio3D/2X. */
+static bool
+s3_virge_dclk_div2(const virge_t *virge)
+{
+    const svga_t *svga = &virge->svga;
+
+    return (virge->chip != S3_TRIO3D2X) && (((svga->miscout >> 2) & 3) == 3) && (svga->seqregs[0x15] & 0x10) && !(svga->seqregs[0x18] & 0x80);
+}
 
 static void
 s3_virge_recalctimings(svga_t *svga)
@@ -1374,21 +1460,12 @@ s3_virge_recalctimings(svga_t *svga)
     svga->split++;
     svga->interlace = !!(svga->crtc[0x42] & 0x20);
 
-    if (((svga->miscout >> 2) & 0x03) == 0x03) {
-        virge->clock.n = svga->seqregs[0x12] & 0x1f;
-        if (virge->chip >= S3_VIRGEGX2) {
-            virge->clock.r = (svga->seqregs[0x12] >> 6) & 0x03;
-            virge->clock.r |= ((svga->seqregs[0x29] & 0x01) << 2);
-        } else if ((virge->chip == S3_VIRGEVX) || (virge->chip == S3_VIRGEDX))
-            virge->clock.r = (svga->seqregs[0x12] >> 5) & 0x07;
-        else
-            virge->clock.r = (svga->seqregs[0x12] >> 5) & 0x03;
-
-        virge->clock.m    = svga->seqregs[0x13] & 0x7f;
-        virge->clock.freq = (((double) virge->clock.m + 2) / (((double) virge->clock.n + 2) * (double) (1 << virge->clock.r))) * 14318184.0;
-
-        svga->clock = (cpuclock * (float) (1ULL << 32)) / virge->clock.freq;
-    }
+    if (virge->chip != S3_TRIO3D2X)
+        svga->clock = (cpuclock * (float) (1ULL << 32)) / virge->clkgen.dclk;
+    else if (((svga->miscout >> 2) & 0x03) == 0x03)
+        svga->clock = (cpuclock * (float) (1ULL << 32)) / s3_virge_dclk_pll(virge);
+    if (s3_virge_dclk_div2(virge))
+        svga->clock *= 2.0;
 
     if ((svga->crtc[0x33] & 0x20) || s3_virge_streams_on(virge)) {
         /* The S3 version of the Cirrus' special blanking mode, with identical behavior. */
@@ -1444,7 +1521,7 @@ s3_virge_recalctimings(svga_t *svga)
         /* CR3A bit 4 alone selects the 8, 16 and 24 bpp modes, whatever GR05 bit 6 says, as on the Trio64V+. */
         svga->lowres = !(svga->crtc[0x3a] & 0x10);
         if (svga->crtc[0x3a] & 0x10) {
-            //pclog("BPP=%d, hdisp=%d, cr67=%02x, cr5d=%02x, cr1=%02x, cr43 bit 7=%02x, sr15=%02x, sr18=%02x, cr17 bit 2=%02x, sr1=%02x, srb=%02x, cr33=%02x, freq=%lf.\n", svga->bpp, svga->hdisp, svga->crtc[0x67], svga->crtc[0x5d], svga->crtc[1], svga->crtc[0x43] & 0x80, svga->seqregs[0x15], svga->seqregs[0x18], svga->crtc[0x17] & 0x04, svga->seqregs[1], svga->seqregs[0x0b], svga->crtc[0x33], virge->clock.freq);
+            // pclog("BPP=%d, hdisp=%d, cr67=%02x, cr5d=%02x, cr1=%02x, cr43 bit 7=%02x, sr15=%02x, sr18=%02x, cr17 bit 2=%02x, sr1=%02x, srb=%02x, cr33=%02x.\n", svga->bpp, svga->hdisp, svga->crtc[0x67], svga->crtc[0x5d], svga->crtc[1], svga->crtc[0x43] & 0x80, svga->seqregs[0x15], svga->seqregs[0x18], svga->crtc[0x17] & 0x04, svga->seqregs[1], svga->seqregs[0x0b], svga->crtc[0x33]);
             switch (svga->bpp) {
                 case 8:
                     svga->render = svga_render_8bpp_highres;
@@ -2214,6 +2291,31 @@ s3_virge_wait_fifo_idle(virge_t *virge)
     }
 }
 
+/* MM8504 bits 15-14 = 10b, or CR66 bit 1: S3d Engine software reset. The FIFO thread owns the queue and the
+   engine, so it stops the running command and drops what is queued (s3_virge_engine_reset_fifo()). Wait for
+   it here, so that nothing the guest writes after the reset is dropped with it. */
+static void
+s3_virge_engine_reset(virge_t *virge)
+{
+    /* There is no book of the Trio3D/2X. */
+    if (virge->chip == S3_TRIO3D2X)
+        return;
+
+    virge->engine_reset = 1;
+    while (virge->engine_reset || virge->virge_busy) {
+        wake_fifo_thread(virge);
+        thread_wait_event(virge->fifo_not_full_event, 1);
+    }
+}
+
+static void
+s3_virge_subsys_cntl_write(virge_t *virge, uint8_t val)
+{
+    virge->subsys_cntl = val;
+    if ((val & 0xc0) == 0x80)
+        s3_virge_engine_reset(virge);
+}
+
 /*
  * The S3d FIFO has 16 slots, fewer than the registers of a triangle, so on
  * the chip a program is never more than about a triangle ahead of the
@@ -2332,7 +2434,7 @@ s3_virge_mmio_read(uint32_t addr, void *priv)
             return ret;
         case 0x8505:
             ret = 0xc0;
-            if (virge->virge_busy || !FIFO_EMPTY || s3d_engine_busy(virge))
+            if (s3_virge_status_busy(virge))
                 ret |= 0x10;
             else
                 ret |= 0x30;
@@ -2382,7 +2484,7 @@ s3_virge_mmio_read_w(uint32_t addr, void *priv)
     switch (addr & 0xfffe) {
         case 0x8504:
             ret = 0xc000;
-            if (virge->virge_busy || !FIFO_EMPTY || s3d_engine_busy(virge))
+            if (s3_virge_status_busy(virge))
                 ret |= 0x1000;
             else
                 ret |= 0x3000;
@@ -2490,7 +2592,7 @@ s3_virge_mmio_read_l(uint32_t addr, void *priv)
 
         case 0x8504:
             ret = 0x0000c000;
-            if (virge->virge_busy || !FIFO_EMPTY || s3d_engine_busy(virge))
+            if (s3_virge_status_busy(virge))
                 ret |= 0x00001000;
             else
                 ret |= 0x00003000;
@@ -2983,6 +3085,20 @@ s3_virge_mmio_write_fifo_l(virge_t *virge, uint32_t addr, uint32_t val)
     }
 }
 
+/* The engine reset, on the FIFO thread. The registers keep their values: what the reset does to them is not in
+   the books. */
+static void
+s3_virge_engine_reset_fifo(virge_t *virge)
+{
+    virge->fifo_read_idx = virge->fifo_write_idx;
+    s3d_finish(virge); /* The lanes skip what they have left. */
+    virge->s3d.h               = 0;
+    virge->s3d.data_left_count = 0;
+    virge->s3d.data_skip       = 0;
+    virge->host_data_wait      = 0;
+    virge->engine_reset        = 0;
+}
+
 static void
 fifo_thread(void *param)
 {
@@ -2993,7 +3109,7 @@ fifo_thread(void *param)
         thread_wait_event(virge->wake_fifo_thread, -1);
         thread_reset_event(virge->wake_fifo_thread);
         virge->virge_busy = 1;
-        while (!FIFO_EMPTY) {
+        while (!FIFO_EMPTY && !virge->engine_reset) {
             fifo_entry_t *fifo = &virge->fifo[virge->fifo_read_idx & FIFO_MASK];
             uint32_t      val  = fifo->val;
 
@@ -3033,6 +3149,8 @@ fifo_thread(void *param)
             if (FIFO_ENTRIES > 0xe000)
                 thread_set_event(virge->fifo_not_full_event);
         }
+        if (virge->engine_reset)
+            s3_virge_engine_reset_fifo(virge);
         s3d_wake_pending_flush(virge);
         virge->virge_busy = 0;
         virge->subsys_stat |= (INT_FIFO_EMP | INT_3DF_EMP);
@@ -3155,6 +3273,15 @@ s3_virge_mmio_write(uint32_t addr, uint8_t val, void *priv)
 
                     s3_virge_mem_port_write(virge, addr, (uint32_t) val << sh, 0xffu << sh);
                 }
+                break;
+
+            case 0x8504:
+                virge->subsys_stat &= ~val;
+                s3_virge_update_irqs(virge);
+                break;
+            case 0x8505:
+                s3_virge_subsys_cntl_write(virge, val);
+                s3_virge_update_irqs(virge);
                 break;
 
             case 0xff20:
@@ -3360,7 +3487,7 @@ s3_virge_mmio_write_l(uint32_t addr, uint32_t val, void *priv)
 
             case 0x8504:
                 virge->subsys_stat &= ~(val & 0xff);
-                virge->subsys_cntl = (val >> 8);
+                s3_virge_subsys_cntl_write(virge, val >> 8);
                 s3_virge_update_irqs(virge);
                 break;
 
@@ -4401,8 +4528,10 @@ s3_virge_bitblt(virge_t *virge, int count, uint32_t cpu_dat)
     uint32_t  src_bg_clr;
 
     /* Not for image data, that belongs to a command that has begun. */
-    if (count == -1)
+    if (count == -1) {
         s3d_finish(virge);
+        virge->host_data_wait = 0;
+    }
 
     switch (virge->s3d.cmd_set & CMD_SET_FORMAT_MASK) {
         case CMD_SET_FORMAT_8:
@@ -4480,8 +4609,10 @@ s3_virge_bitblt(virge_t *virge, int count, uint32_t cpu_dat)
                 virge->s3d.data_left_count = 0;
                 virge->s3d.data_skip       = (virge->s3d.cmd_set & CMD_SET_FDO_MASK) >> 9;
 
-                if (virge->s3d.cmd_set & CMD_SET_IDS)
+                if (virge->s3d.cmd_set & CMD_SET_IDS) {
+                    virge->host_data_wait = !!virge->s3d.h;
                     return;
+                }
                 if (s3_virge_bitblt_copy_rows(virge, x_mul, x_inc, y_inc))
                     return;
             }
@@ -4502,7 +4633,7 @@ s3_virge_bitblt(virge_t *virge, int count, uint32_t cpu_dat)
                 }
                 virge->s3d.data_skip = 0;
             }
-            while (count) {
+            while (count && !virge->engine_reset) {
                 uint32_t src_addr  = virge->s3d.src_base + (virge->s3d.src_x * x_mul) +
                                      (virge->s3d.src_y * virge->s3d.src_str);
                 uint32_t dest_addr = virge->s3d.dest_base + (virge->s3d.dest_x * x_mul) +
@@ -4592,8 +4723,10 @@ s3_virge_bitblt(virge_t *virge, int count, uint32_t cpu_dat)
                             count &= count_mask;
                             break;
                     }
-                    if (!virge->s3d.h)
+                    if (!virge->s3d.h) {
+                        virge->host_data_wait = 0;
                         return;
+                    }
                 } else
                     virge->s3d.w--;
             }
@@ -4611,7 +4744,7 @@ s3_virge_bitblt(virge_t *virge, int count, uint32_t cpu_dat)
                 virge->s3d.rop    = (virge->s3d.cmd_set >> 17) & 0xff;
             }
 
-            while (count && virge->s3d.h) {
+            while (count && virge->s3d.h && !virge->engine_reset) {
                 uint32_t dest_addr = virge->s3d.dest_base + (virge->s3d.dest_x * x_mul) + (virge->s3d.dest_y * virge->s3d.dest_str);
                 uint32_t source    = virge->s3d.pat_fg_clr;
                 uint32_t dest      = 0;
@@ -4662,7 +4795,7 @@ s3_virge_bitblt(virge_t *virge, int count, uint32_t cpu_dat)
                 const int x_dir  = virge->s3d.line_dir ? 1 : -1;
                 int       prev_x = 0;
 
-                while (virge->s3d.h) {
+                while (virge->s3d.h && !virge->engine_reset) {
                     const int cur_x = (int32_t) virge->s3d.dest_x >> 20;
                     int       x     = (cur_x == prev_x) ? cur_x : (prev_x + x_dir);
                     int       xend  = cur_x;
@@ -4710,7 +4843,7 @@ s3_virge_bitblt(virge_t *virge, int count, uint32_t cpu_dat)
             virge->s3d.rop = (virge->s3d.cmd_set >> 17) & 0xff;
             /* Every part of a polygon starts at Y START, unlike the books say (measured on a ViRGE/VX). */
             virge->s3d.dest_y = virge->s3d.pystart;
-            while (virge->s3d.h) {
+            while (virge->s3d.h && !virge->engine_reset) {
                 int x    = (int32_t) virge->s3d.dest_l >> 20;
                 int xend = (int32_t) virge->s3d.dest_r >> 20;
                 int y    = virge->s3d.dest_y;
@@ -6085,8 +6218,11 @@ s3d_lane_advance(virge_t *virge, int lane, uint32_t read_idx)
         done_idx = atomic_load(&render->done_idx);
         if ((done_idx != write_idx) &&
             atomic_compare_exchange_strong(&render->done_idx, &done_idx, write_idx)) {
-            virge->subsys_stat |= INT_S3D_DONE;
-            virge->irq_pending++;
+            /* What an engine reset dropped is not done. */
+            if (!virge->engine_reset) {
+                virge->subsys_stat |= INT_S3D_DONE;
+                virge->irq_pending++;
+            }
             thread_set_event(virge->not_full_event); /* See s3d_finish(). */
         }
     }
@@ -6125,7 +6261,7 @@ s3d_lane_run(virge_t *virge, int lane, int *blocked)
                 s3d_wake_thread(virge, thread);
         }
 
-        if (virge->s3d_lanes[slot] & (1 << lane))
+        if ((virge->s3d_lanes[slot] & (1 << lane)) && !virge->engine_reset)
             s3_virge_triangle(virge, &virge->s3d_buffer[slot], lane,
                               (flags & S3D_TRI_SOLO) ? 1 : virge->render_threads);
         if (lane == 0)
@@ -7448,6 +7584,7 @@ s3_virge_reset(void *priv)
 
         s3_virge_disable_handlers(dev);
         dev->virge_busy       = 0;
+        dev->host_data_wait        = 0;
         dev->fifo_write_idx   = 0;
         dev->fifo_read_idx    = 0;
         dev->reset_state->pci_slot = dev->pci_slot;
@@ -7724,8 +7861,22 @@ s3_virge_init(const device_t *info)
         }
     }
 
+    if (virge->chip != S3_TRIO3D2X) {
+        s3_clkgen_init(&virge->clkgen, virge->svga.seqregs);
+        if (virge->chip == S3_VIRGEGX2)
+            virge->svga.seqregs[0x10] = virge->svga.seqregs[0x11] = 0x00; /* As its book says they read after a reset */
+        else if (virge->chip != S3_VIRGEVX)
+            s3_clkgen_fixed_values(virge->svga.seqregs, 0);
+    }
+
     virge->svga.crtc[0x37] = 1 | (7 << 5);
+    if (virge->chip < S3_VIRGEGX2)
+        virge->svga.crtc[0x40] = 0x30;
     virge->svga.crtc[0x53] = 8;
+    /* RAMDAC access through MMIO. The BIOS is to turn it off (DB019-B p. 18-24). The ViRGE/VX and ViRGE/GX2 don't
+       have this bit. */
+    if ((virge->chip == S3_VIRGE) || (virge->chip == S3_VIRGEDX))
+        virge->svga.crtc[0x65] = 0x04;
     /* 3C3h is 00h at power-on in the books. The card comes up enabled here, as the Trio64V+ in vid_s3.c does. */
     virge->vse_3c3 = 1;
 
