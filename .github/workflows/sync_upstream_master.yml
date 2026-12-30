@@ -67,5 +67,27 @@ jobs:
 
           # Never use --force. A concurrent update to fork/master makes this
           # push fail safely, rather than overwriting someone else's commits.
+          # Reject an upstream merge that would accidentally reintroduce ARM64
+          # build jobs into this Windows x64-first fork.
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+          forbidden = re.compile(
+              r'^\s*(?:-\s*)?(?:arch:\s*(?:arm64|aarch64)\b|'
+              r'msystem:\s*CLANGARM64\b|'
+              r'runner:\s*(?:windows-11-arm|ubuntu-\S+-arm|macos-15)\b)',
+              re.I)
+          bad = []
+          for path in sorted(Path('.github/workflows').glob('*.y*ml')):
+              for lineno, line in enumerate(path.read_text().splitlines(), 1):
+                  if not line.lstrip().startswith('#') and forbidden.search(line):
+                      bad.append(f'{path}:{lineno}: {line.strip()}')
+          if bad:
+              print('::error::Upstream introduced an ARM64 build job:\n' +
+                    '\n'.join(bad))
+              sys.exit(1)
+          PY
+
           git push origin HEAD:refs/heads/master
           echo 'Successfully merged upstream/master into fork master.'
