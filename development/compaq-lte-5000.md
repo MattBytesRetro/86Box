@@ -151,3 +151,21 @@ The LTE 5400 is now special-cased to port **80h** without changing the 84h behav
 - Upstream ROM collection: <https://github.com/86Box/roms>
 
 No ROMs or other proprietary firmware are committed in this branch.
+
+
+## First observed POST bring-up (2026-12-30)
+
+User-provided screenshot: 86Box 7.0 running the experimental `[OPTi Viper] Compaq LTE 5400` profile. It reports **POST: BB C5**, an entirely black monitor, and **No signal**. The screenshot's VM configuration lists a **125 MHz Pentium OverDrive MMX**, **72 MB RAM**, **PCI Cirrus GD5434**, and no audio or hard disk.
+
+**Interpretation:** The two hex values are the POST card's recent I/O codes, *not* evidence that the BIOS completed POST. The video device is not producing a frame. Don't assume `BB` or `C5` is a Compaq-specific fatal error without correlating with an actual Compaq firmware trace.
+
+**Critical investigation:** `machine_at_compaq_lte5400_init()` currently calls `bios_load_linear(LTE5400_BIOS, 0x000c0000, 262144, 0)`. This loads BIOS contents across `C0000-FFFFF`, the conventional VGA option-ROM area. The LTE's actual flash, shadow and ROM overlay controls are hardware-specific; verify where firmware and the video BIOS should be decoded. The Bachler LTE BIOS reverse-engineering notes explicitly describe unusual OPTi ROM/RAM mapping and a phase-two BIOS that scans option ROMs. Do not blindly move the BIOS base or replace the video device without testing reset-vector behavior.
+
+**Controlled next tests:**
+1. In the VM configuration use the correct **Pentium 150 MHz** for LTE 5400 rather than the 125 MHz MMX OverDrive substitute, to reduce CPU-related variables.
+2. Preserve the same BIOS file while testing video initialization and check whether the GD5434's ROM appears on the guest bus at C0000 and whether the system BIOS mistakenly claims that range.
+3. Capture `86Box.log` or instrument the first 100 POST port writes and PCI config accesses (especially video, chipset shadow registers, KBC/EC). Record whether POST codes advance after `BB C5`.
+4. Test a real dump / validate hash and contents of the modified flat 256 KiB BIOS. Document any VGA-specific firmware module or compressed block used by the stock laptop.
+5. Prioritize GD754x and actual 80C51SL notebook controller support once memory mapping is verified. The GD5434 is a provisional stand-in, not the actual LTE 5400 video controller.
+
+References: [86Box POST and no-signal semantics](https://86box.readthedocs.io/en/latest/usage/statusbar.html), [Bachler LTE 5000 BIOS reverse engineering](https://www.bachler.se/lte5000xtide/).
