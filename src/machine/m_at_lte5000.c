@@ -27,8 +27,6 @@
  * The image itself is intentionally not part of this source repository.
  * This path is local/user-provided and is NOT part of the official ROM pack.
  */
-extern const device_t pcic_pd6722_device;
-
 #define LTE5400_BIOS "roms/machines/lte5400/lte5000-xtide-flat-rom.bin"
 
 int
