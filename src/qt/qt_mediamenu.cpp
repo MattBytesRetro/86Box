@@ -1692,8 +1692,9 @@ MediaMenu::cdromUpdateMenu(int i)
             }
         }
         menu->setIcon(submenuIcon(icon_name, !anyDisc));
-        menu->setTitle(tr("&CD-ROM %1 (NEC MultiSpin 4X4)").arg(i + 1));
-        menu->setToolTip(tr("CD-ROM %1 (ATAPI NEC MultiSpin 4X4)").arg(i + 1));
+        const int speed = cdrom_get_speed(cdrom[i].type);
+        menu->setTitle(tr("&CD-ROM %1 (NEC MultiSpin %2X4)").arg(i + 1).arg(speed));
+        menu->setToolTip(tr("CD-ROM %1 (ATAPI NEC MultiSpin %2X4)").arg(i + 1).arg(speed));
         return;
     }
 
