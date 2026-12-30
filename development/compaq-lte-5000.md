@@ -153,6 +153,14 @@ The LTE 5400 is now special-cased to port **80h** without changing the 84h behav
 No ROMs or other proprietary firmware are committed in this branch.
 
 
+## Diagnostic FDC substitution after BB/C5 test (2026-12-30)
+
+The user's floppy menu confirms `LTE5400_POST_Diagnostic_1440K.img` is mounted in drive A:, but POST remains `BB C5`. Static ROM disassembly shows that after writing `BB`, the boot path attempts an INT 13h floppy-sector read and, on carry/error, retries without a new POST code. This is **consistent with** a floppy read failure but doesn't uniquely diagnose the cause (firmware interrupt vectors, initialization, controllers, media, and video ROM handling remain possibilities).
+
+The original machine scaffold used `fdc37c6xx_device` (`FDC37C665`), an **SMC Super I/O** chip that doesn't match the real LTE's **National Semiconductor PC87334**. For controlled troubleshooting, commit `02810207f229` substitutes the **generic 86Box AT FDC** when the machine uses its internal floppy-controller setting. This is deliberately provisional and intended to isolate one compatibility issue, **not** to claim that the PC87334 has been emulated.
+
+**Retest:** install a Windows x64 development build containing `02810207f229` (or later), keep the same modified BIOS and diagnostic floppy mounted, hard-reset the LTE VM, and report the POST numbers. The diagnostic floppy writes `BD` to port 80h if successfully entered; `BD BC` would indicate progress past the read. `BB C5` again would mean this substitution was insufficient, and the next step should be tracing the BIOS's INT 13h vector, error status, and video-option-ROM entry.
+
 ## First observed POST bring-up (2026-12-30)
 
 User-provided screenshot: 86Box 7.0 running the experimental `[OPTi Viper] Compaq LTE 5400` profile. It reports **POST: BB C5**, an entirely black monitor, and **No signal**. The screenshot's VM configuration lists a **125 MHz Pentium OverDrive MMX**, **72 MB RAM**, **PCI Cirrus GD5434**, and no audio or hard disk.
