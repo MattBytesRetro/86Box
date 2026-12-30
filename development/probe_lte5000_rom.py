@@ -73,7 +73,7 @@ def inspect(path: Path) -> bool:
                     cursor += 1
                 print(f"  {tag.decode():8s}: {', '.join(matches) if matches else 'absent'}")
             for off in (0x2C000, 0x2F000):
-                if data[off:off + 2] == b"\\x55\\xaa":
+                if data[off:off + 2] == bytes.fromhex("55 aa"):
                     print(f"  ROM header:     offset {off:05X}h, {data[off + 2] * 512} bytes")
         print("  NOTE: modified XTIDE BIOS, NOT an original Compaq image.")
     elif path.suffix.lower() == ".eef":
