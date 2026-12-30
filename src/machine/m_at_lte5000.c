@@ -17,6 +17,7 @@
 #include <86box/device.h>
 #include <86box/machine.h>
 #include <86box/rom.h>
+#include <86box/io.h>
 #include <86box/pci.h>
 #include <86box/chipset.h>
 #include <86box/keyboard.h>
@@ -31,6 +32,64 @@
  * This path is local/user-provided and is NOT part of the official ROM pack.
  */
 #define LTE5400_BIOS "roms/machines/lte5400/lte5000-xtide-flat-rom.bin"
+
+/*
+ * Temporary guest-I/O diagnostics.  86Box permits multiple handlers on a
+ * port: reads are ANDed, so returning FF does not alter the device's value;
+ * writes are delivered to both handlers.  Limit log volume during the
+ * firmware's repeated polling of the floppy controller.
+ *
+ * These probes are confined to this experimental LTE machine profile and
+ * must be removed once genuine 80C51SL/PC87334/GD7543 support lands.
+ */
+static unsigned lte5400_fdc_probe_reads;
+static unsigned lte5400_fdc_probe_writes;
+static unsigned lte5400_opti_probe_reads;
+static unsigned lte5400_opti_probe_writes;
+
+static uint8_t
+lte5400_fdc_probe_read(uint16_t port, void *priv)
+{
+    (void) priv;
+
+    if (lte5400_fdc_probe_reads++ < 32)
+        pclog("LTE5400 FDC: IN  %04Xh (sample %u)\\n",
+              port, lte5400_fdc_probe_reads);
+
+    return 0xff;
+}
+
+static void
+lte5400_fdc_probe_write(uint16_t port, uint8_t val, void *priv)
+{
+    (void) priv;
+
+    if (lte5400_fdc_probe_writes++ < 96)
+        pclog("LTE5400 FDC: OUT %04Xh = %02Xh (sample %u)\\n",
+              port, val, lte5400_fdc_probe_writes);
+}
+
+static uint8_t
+lte5400_opti_probe_read(uint16_t port, void *priv)
+{
+    (void) priv;
+
+    if (lte5400_opti_probe_reads++ < 16)
+        pclog("LTE5400 OPTi: IN  %04Xh (sample %u)\\n",
+              port, lte5400_opti_probe_reads);
+
+    return 0xff;
+}
+
+static void
+lte5400_opti_probe_write(uint16_t port, uint8_t val, void *priv)
+{
+    (void) priv;
+
+    if (lte5400_opti_probe_writes++ < 64)
+        pclog("LTE5400 OPTi: OUT %04Xh = %02Xh (sample %u)\\n",
+              port, val, lte5400_opti_probe_writes);
+}
 
 int
 machine_at_compaq_lte5400_init(const machine_t *model)
@@ -80,6 +139,19 @@ machine_at_compaq_lte5400_init(const machine_t *model)
      */
     if (pcmcia_controller_type == PCMCIA_CONTROLLER_INTERNAL)
         device_add(machine_get_pcmcia_device(machine));
+
+    /* Observe the firmware's ROM-shadow and floppy initialization without
+     * changing the values read by the real hardware devices.
+     */
+    lte5400_fdc_probe_reads = 0;
+    lte5400_fdc_probe_writes = 0;
+    lte5400_opti_probe_reads = 0;
+    lte5400_opti_probe_writes = 0;
+    io_sethandler(0x03f0, 0x0008, lte5400_fdc_probe_read, NULL, NULL,
+                  lte5400_fdc_probe_write, NULL, NULL, NULL);
+    io_sethandler(0x0022, 0x0003, lte5400_opti_probe_read, NULL, NULL,
+                  lte5400_opti_probe_write, NULL, NULL, NULL);
+    pclog("LTE5400 diagnostics armed (OPTi 22h-24h, FDC 3F0h-3F7h)\\n");
 
     /* The real system's 256 KiB flash part/aliases still need checking. */
     return ret;
