@@ -19778,6 +19778,7 @@ const machine_t machines[] = {
         .vid_device               = NULL,
         .snd_device               = NULL,
         .net_device               = NULL,
+        .pcmcia_device            = &pcic_pd6722_device,
         .aliases                  = { "" }
     },
 
