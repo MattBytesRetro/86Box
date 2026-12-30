@@ -4958,14 +4958,18 @@ cdrom_insert(const uint8_t id)
         dev->insert(dev->priv);
 }
 
-/* The NEC CDR-251 is one ATAPI mechanism with four CD slots.
+/* NEC MultiSpin CDR-C251 (4x4) and CDR-4300A (6x4) are one ATAPI
+ * mechanism with four CD slots. Both use the same changer backend.
  * Only the selected slot uses the standard 86Box CD-ROM backend.
  */
 int
 cdrom_is_nec_changer(const cdrom_t *dev)
 {
-    return (dev != NULL) &&
-           !strcmp(cdrom_get_internal_name(dev->type), "nec_251");
+    if (dev == NULL)
+        return 0;
+
+    const char *name = cdrom_get_internal_name(dev->type);
+    return !strcmp(name, "nec_251") || !strcmp(name, "nec_4300a");
 }
 
 int
