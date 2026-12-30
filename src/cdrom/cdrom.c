@@ -1421,10 +1421,14 @@ cdrom_drive_reset(cdrom_t *dev)
 
     dev->dpm_angle = -1.0;
 
-    if (cdrom_is_generic(dev->type))
-        dev->real_speed  = dev->speed;
+    if (cdrom_is_nec_changer(dev)) {
+        /* Honor the user-selected read speed without changing the NEC
+         * mechanism's advertised maximum or its ATAPI identity. */
+        dev->real_speed = MIN(MAX((int) dev->speed, 1), cdrom_get_speed(dev->type));
+    } else if (cdrom_is_generic(dev->type))
+        dev->real_speed = dev->speed;
     else
-        dev->real_speed  = cdrom_get_speed(dev->type);
+        dev->real_speed = cdrom_get_speed(dev->type);
     dev->disc_speed = 0;
 
     dev->write_speed = cdrom_get_write_speed(dev->type);
@@ -1856,6 +1860,11 @@ cdrom_get_disc_read_speed(const cdrom_t *dev)
 int
 cdrom_get_full_speed(const cdrom_t *dev)
 {
+    /* A MultiSpin may be throttled to 1x..4x or 1x..6x in Settings. The
+     * hardware model still reports its original rated maximum speed. */
+    if (cdrom_is_nec_changer(dev))
+        return MIN(MAX((int) dev->speed, 1), cdrom_get_speed(dev->type));
+
     const int speed = cdrom_get_disc_read_speed(dev);
 
     switch (dev->cd_status) {
@@ -2028,22 +2037,6 @@ cdrom_get_identify_model(const int type, char *name, const int id)
 void
 cdrom_get_name(const int type, char *name)
 {
-    /* Display the real NEC MultiSpin model first while preserving its
-     * emulated firmware identity in parentheses. The drive table's model
-     * and protocol inquiry strings intentionally remain unchanged.
-     */
-    const char *internal_name = cdrom_drive_types[type].internal_name;
-    if (!strcmp(internal_name, "nec_251")) {
-        sprintf(name, "NEC CDR-C251 (CD-ROM DRIVE:251) %s",
-                cdrom_drive_types[type].revision);
-        return;
-    }
-    if (!strcmp(internal_name, "nec_4300a")) {
-        sprintf(name, "NEC CDR-4300A (CD-ROM DRIVE:252) %s",
-                cdrom_drive_types[type].revision);
-        return;
-    }
-
     char n[2048] = { 0 };
 
     cdrom_generate_name(type, n, 0);
