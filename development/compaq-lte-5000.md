@@ -176,6 +176,19 @@ The user tested the newly compiled Windows x64 build containing the standard AT 
 
 Do not force a guessed success code into the POST card or patch the ROM to bypass errors; we need to establish what hardware the BIOS actually expects.
 
+## FDC motor-A disabled: decoded result-byte trace (2026-12-30)
+
+The next logfile from the user (2026-12-30 17:47:20) has actual FDC return values, not just I/O addresses.
+
+**Confirmed sequence:**
+- The guest repeatedly writes `3Ch` to digital output port `03F2h`; the FDC internal DOR is actually **`2Ch`**. In an AT floppy controller, `3Ch` requests both motors A and B, while `2Ch` has motor A's `10h` bit cleared.
+- 86Box's `fdc_write()` **intentionally strips motor-enable bits when `fdd_get_flags(drv)` is zero** (no configured drive on that FDC physical unit). Therefore this discrepancy strongly suggests drive A is mapped to an unavailable drive. This may be a mismatch in A/B configuration, an unexpected `fdc->bus` allocation, or a controller drive-swap state. Do not force the bit on without establishing which.
+- The first RECALIBRATE returns `ST0=70h`, which matches the FDC's failure path when the selected drive is missing or the motor isn't on. The SEEK operation subsequently reports `ST0=20h`, but this is not proof the drive is functional (86Box intentionally reports success for some failed SEEK scenarios).
+- The BIOS sends `4Ah 00h` (MFM READ ID, physical drive unit 0), then reads Main Status Register `03F4h` **more than 131,000 times**. It stays `70h` (request-for-master bit 7 is clear), with no result bytes returned. This is a *stalled Read ID command*, not a completed read showing disk-format failure. Consequently the code never reaches the diagnostic floppy boot sector or emits POST `BC`.
+- The user previously mounted the proper diagnostic image. This is primarily a drive/controller mapping question, not a reason to replace the floppy image.
+
+**Next instrumented source change:** LTE-only FDC logs now print the controller's `bus`, `swap` state, current FDC selection, both globally configured floppy types/flags/media paths, the controller's actual unit-A/B types/flags, and both requested and effective DOR/motor states. This observation does **not** change floppy timing, motor bits, or other hardware behavior. After compiling, launch the VM and share the first `LTE5400 FDC MAP:` and `LTE5400 FDC MOTOR:` lines. If controller unit A has type 0 while global A is configured, investigate bus ownership; if global A is type 0 and B is configured, move the 1.44 MB drive definition into floppy drive A in VM Settings.
+
 ## Readable FDC diagnostics from real LTE 5400 log (2026-12-30)
 
 The user launched `86Box-LTE5400.exe` with the `-L` logging option and supplied the captured output. This proves the guest is doing real I/O and the floppy controller receives commands; the monitor still reports `No signal` and the most recent POST values remain `BB C5`.
