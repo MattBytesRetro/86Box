@@ -1301,6 +1301,7 @@ void
 fdc_write(uint16_t addr, uint8_t val, void *priv)
 {
     fdc_t *fdc = (fdc_t *) priv;
+    const uint8_t requested_dor = val;
 
     int drive;
     int drive_num;
@@ -1417,6 +1418,21 @@ fdc_write(uint16_t addr, uint8_t val, void *priv)
                             val &= ~(0x10 << drive_num);
                         else
                             fdd_set_motor_enable(drv, (val & (0x10 << drive_num)));
+                    }
+                    /* LTE research: observe selected drive after the FDC
+                     * has filtered motor bits for absent drives. Do not
+                     * override the bits; we need to identify the cause.
+                     */
+                    if (machines[machine].init == machine_at_compaq_lte5400_init &&
+                        lte5400_dor_writes++ < 24) {
+                        const fdd_drive_t *unit_a = (const fdd_drive_t *) fdc->fdd[real_drive(fdc, 0)];
+                        const fdd_drive_t *unit_b = (const fdd_drive_t *) fdc->fdd[real_drive(fdc, 1)];
+                        pclog("LTE5400 FDC MOTOR: requested=%02Xh effective=%02Xh "
+                              "bus=%u swap=%u A(type=%d flags=%02X motor=%d empty=%d) "
+                              "B(type=%d flags=%02X motor=%d empty=%d)\n",
+                              requested_dor, val, (unsigned) fdc->bus, (unsigned) fdc->swap,
+                              unit_a->type, fdd_get_flags((void *) unit_a), unit_a->motoron, unit_a->empty,
+                              unit_b->type, fdd_get_flags((void *) unit_b), unit_b->motoron, unit_b->empty);
                     }
                     drive_num     = real_drive(fdc, val & 0x03);
                     current_drive = drive_num;
@@ -2127,6 +2143,7 @@ static uint32_t lte5400_msr_reads;
 static uint32_t lte5400_msr_lines;
 static uint32_t lte5400_data_reads;
 static uint8_t lte5400_prev_msr;
+static uint32_t lte5400_dor_writes;
 
 uint8_t
 fdc_read(uint16_t addr, void *priv)
@@ -3751,6 +3768,21 @@ fdc_init(const device_t *info)
         lte5400_msr_lines = 0;
         lte5400_data_reads = 0;
         lte5400_prev_msr = 0xff;
+        lte5400_dor_writes = 0;
+        /* Distinguish drive-A config from an FDC on another four-drive bus. */
+        const fdd_drive_t *unit_a = (const fdd_drive_t *) fdc->fdd[real_drive(fdc, 0)];
+        const fdd_drive_t *unit_b = (const fdd_drive_t *) fdc->fdd[real_drive(fdc, 1)];
+        pclog("LTE5400 FDC MAP: bus=%u swap=%u selected=%d "
+              "global_A(type=%d flags=%02X empty=%d image=%s) "
+              "global_B(type=%d flags=%02X empty=%d image=%s) "
+              "unit_A(type=%d flags=%02X empty=%d) unit_B(type=%d flags=%02X empty=%d)\n",
+              (unsigned) fdc->bus, (unsigned) fdc->swap, fdc_current[0],
+              drives[0].type, fdd_get_flags(&drives[0]), drives[0].empty,
+              drives[0].image_path[0] ? drives[0].image_path : "(none)",
+              drives[1].type, fdd_get_flags(&drives[1]), drives[1].empty,
+              drives[1].image_path[0] ? drives[1].image_path : "(none)",
+              unit_a->type, fdd_get_flags((void *) unit_a), unit_a->empty,
+              unit_b->type, fdd_get_flags((void *) unit_b), unit_b->empty);
     }
 
     if (fdc->flags & (FDC_FLAG_5550 | FDC_FLAG_TANDY2K))
