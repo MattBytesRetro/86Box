@@ -2120,6 +2120,14 @@ fdc_data_pending(const fdc_t *fdc)
     return 0;
 }
 
+/* Experimental LTE 5400 only: capture actual FDC return values rather
+ * than only the port accesses from the motherboard's passive I/O probe.
+ */
+static uint32_t lte5400_msr_reads;
+static uint32_t lte5400_msr_lines;
+static uint32_t lte5400_data_reads;
+static uint8_t lte5400_prev_msr;
+
 uint8_t
 fdc_read(uint16_t addr, void *priv)
 {
@@ -2432,6 +2440,27 @@ fdc_read(uint16_t addr, void *priv)
             } default:
                 ret = 0xff;
         }
+    /* Keep status polling logs bounded while recording all early FDC result
+     * bytes. The 3F4h Main Status Register often gets polled repeatedly.
+     */
+    if (machines[machine].init == machine_at_compaq_lte5400_init) {
+        if ((addr & 7) == 4) {
+            const uint32_t n = ++lte5400_msr_reads;
+            const int changed = (ret != lte5400_prev_msr);
+            if (lte5400_msr_lines < 180 &&
+                ((n <= 48) || changed || ((n % 1024) == 0))) {
+                pclog("LTE5400 FDC RETURN: MSR %04Xh = %02Xh (read %u; DOR=%02Xh, cmd=%02Xh, stat=%02Xh, phase=%u/%u)\n",
+                      addr, ret, n, fdc->dor, fdc->command, fdc->stat,
+                      fdc->pnum, fdc->ptot);
+                ++lte5400_msr_lines;
+            }
+            lte5400_prev_msr = ret;
+        } else if ((addr & 7) == 5 && lte5400_data_reads++ < 120) {
+            pclog("LTE5400 FDC RETURN: DATA %04Xh = %02Xh (read %u; DOR=%02Xh, cmd=%02Xh, ST0=%02Xh, ST1=%02Xh, ST2=%02Xh)\n",
+                  addr, ret, lte5400_data_reads, fdc->dor, fdc->command,
+                  fdc->st0, fdc->st5, fdc->st6);
+        }
+    }
     fdc_log("[%04X:%08X] Read FDC %04X %02X [%i:%02X]\n", CS, cpu_state.pc, addr, ret, drive, fdc->dor & (0x10 << drive));
     return ret;
 }
@@ -3716,6 +3745,13 @@ fdc_init(const device_t *info)
     }
 
     fdc->flags = (uint64_t) info->local;
+
+    if (machines[machine].init == machine_at_compaq_lte5400_init) {
+        lte5400_msr_reads = 0;
+        lte5400_msr_lines = 0;
+        lte5400_data_reads = 0;
+        lte5400_prev_msr = 0xff;
+    }
 
     if (fdc->flags & (FDC_FLAG_5550 | FDC_FLAG_TANDY2K))
         fdc->irq = 4;
