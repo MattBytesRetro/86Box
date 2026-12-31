@@ -176,6 +176,19 @@ The user tested the newly compiled Windows x64 build containing the standard AT 
 
 Do not force a guessed success code into the POST card or patch the ROM to bypass errors; we need to establish what hardware the BIOS actually expects.
 
+## Readable FDC diagnostics from real LTE 5400 log (2026-12-30)
+
+The user launched `86Box-LTE5400.exe` with the `-L` logging option and supplied the captured output. This proves the guest is doing real I/O and the floppy controller receives commands; the monitor still reports `No signal` and the most recent POST values remain `BB C5`.
+
+**Observed guest I/O:**
+- OPTi chipset setup writes index `ACh`/value `5Bh` at ports `22h`/`24h`, then numerous 55x register writes. The trace includes several reads from `24h`; the previous logger does not record returned register values.
+- FDC Digital Output Register `3F2h`: initially `00h` (reset), then repeated `3Ch`. For a standard PC/AT FDC, `3Ch` enables the controller, IRQ/DMA, and **both drive A and drive B motors** while selecting drive 0. **It does not indicate motor A is off.** The LTE's original electrical wiring remains unknown.
+- FDC `3F7h = 00h` configures the normal 500 kbit/s transfer rate; the 1.44 MB diagnostic image is appropriate for that rate.
+- FDC command/data `3F5h` writes `08` (SENSE INTERRUPT), `03 B0 01` (SPECIFY), `07 00` (RECALIBRATE drive 0), `0F 00 00` (SEEK drive 0), and finally `4A 00` (**MFM READ ID** on unit 0).
+- The provided trace stops after the READ ID parameters. It records only port addresses for reads and caps captured reads at 32, so **it does not tell us whether the controller returned an error, a valid ID, or remained busy**. It does *not* yet demonstrate a sector-read command, completion, or transfer to the diagnostic boot sector.
+
+**Next investigation:** Added bounded instrumentation directly to `src/floppy/fdc_common_upd765.c`, conditional on the experimental LTE machine, to log the *actual returned bytes* from the Main Status Register `3F4h` and Data Register `3F5h`. It logs early polls, status transitions, and limited later samples without changing device responses or affecting other boards. Restart with the updated Windows x64 build, same ROM and disk, then provide `LTE5400 FDC RETURN:` lines from the new logfile. In particular examine the READ ID result/status bytes before changing more hardware assumptions.
+
 ## First observed POST bring-up (2026-12-30)
 
 User-provided screenshot: 86Box 7.0 running the experimental `[OPTi Viper] Compaq LTE 5400` profile. It reports **POST: BB C5**, an entirely black monitor, and **No signal**. The screenshot's VM configuration lists a **125 MHz Pentium OverDrive MMX**, **72 MB RAM**, **PCI Cirrus GD5434**, and no audio or hard disk.
