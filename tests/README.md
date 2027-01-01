@@ -44,7 +44,7 @@ configure command to use shared Qt 6. Omit `--parallel 4` below to run the
 tests serially as in the Windows job.
 
 ```sh
-cmake --build build --target tests/all src/cpu/tests/all debugger_commands_tests pc98_118_deviceconfig_tests -- -k 0
+cmake --build build --target tests/all src/cpu/tests/all debugger_commands_tests pc98_118_deviceconfig_tests deviceconfig_depends_tests -- -k 0
 QT_QPA_PLATFORM=offscreen ctest --test-dir build --parallel 4 --output-on-failure --no-tests=error -E '^Rage128\.'
 ```
 
@@ -155,6 +155,7 @@ ctest --test-dir build/pc98-video --output-on-failure --no-tests=error
 | [x87](cpu/CMakeLists.txt) | `x87_f2xm1_tests`, `x87_underflow_tests`, `x87_8087_status_tests` |
 | [CPU timing](../src/cpu/tests/CMakeLists.txt) | `timing-regression`, `timing-pairs`, `throughput-control`, `k5-` |
 | [Intel 386EX DMA](chipset/CMakeLists.txt) | `Intel386EX.DMA` |
+| [TS-3x00 boards](machine/ts3x00/CMakeLists.txt) | `ts3100_rom_card`, `ts3x00_socket` |
 | [Memory mapping and threaded access](mem/CMakeLists.txt) | `remap_top_test`, `row_boundary_test`, `phys_read_thread_test`, `phys_write_thread_test`, `written_over_page_test` |
 | [ISA memory cards](device/CMakeLists.txt) | `isamem_sixpak286`, `isamem_iab`, `isamem_iab_glue`, `isamem_everex`, `isamem_ec1834` |
 
@@ -443,7 +444,7 @@ The replay harness ([`tests/video/rage128/replay-harness`](video/rage128/replay-
 | Area | CTest names or prefixes |
 | --- | --- |
 | [NAND flash](device/CMakeLists.txt) | `nand` |
-| [DiskOnChip](device/CMakeLists.txt) | `diskonchip` |
+| [DiskOnChip](device/CMakeLists.txt) | `diskonchip`, `isarom` |
 | [Keyboard and serial devices](device/CMakeLists.txt) | `VectraKbcTest.`, `SerialBackend.`, `serial_board_ask`, `kbc_ec1834` |
 | [USB hubs](device/CMakeLists.txt) | `usb_hub_reset`, `usb_hubs` (GCC) |
 | [PCMCIA](pcmcia/CMakeLists.txt) | `Pcmcia.pcic`, `Pcmcia.pd6729`, `Pcmcia.cis`, `Pcmcia.mfc`, `Pcmcia.slots`, `Pcmcia.cf` |
@@ -547,8 +548,8 @@ For the Qt tests, use the headless setup in
 [Build and run](#build-and-run).
 
 ```sh
-cmake --build build --target debugger_commands_tests pc98_118_deviceconfig_tests
-ctest --test-dir build -R '^(DebuggerCommands|PC98_118_DeviceConfig)$' --output-on-failure --no-tests=error
+cmake --build build --target debugger_commands_tests pc98_118_deviceconfig_tests deviceconfig_depends_tests
+ctest --test-dir build -R '^(DebuggerCommands|PC98_118_DeviceConfig|DeviceConfig_Depends)$' --output-on-failure --no-tests=error
 ```
 
 ### INI configuration parser
@@ -563,6 +564,18 @@ ctest --test-dir build --output-on-failure -R '^Ini'
 ```
 
 Build with AddressSanitizer to check the long-name cases for memory errors.
+
+### Automation I/O log
+
+The optional `automation/iolog_smoke.py` runs a headless emulator build with
+`AUTOMATION=ON` against a UNIX socket and checks the `iolog` command: the
+port filter, the 24-byte record layout, `read`/`clear`/`off`, the `reads`
+keyword and, with `--wrap`, the ring's wrap-around. It needs no guest OS:
+the `iow`/`ior` commands make the port accesses themselves. Run:
+
+```sh
+python3 tests/automation/iolog_smoke.py --emulator <build>/src/86Box --roms <roms>
+```
 
 ## Manual machine checks
 
