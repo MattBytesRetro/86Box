@@ -85,7 +85,7 @@ jobs:
           forbidden = re.compile(
               r'^\s*(?:-\s*)?(?:arch:\s*(?:arm64|aarch64)\b|'
               r'msystem:\s*CLANGARM64\b|'
-              r'runner:\s*(?:windows-11-arm|ubuntu-\S+-arm|macos-15)\b)',
+              r"runner:\s*(?P<quote>['\"]?)(?:windows-11-arm|ubuntu-[\w.-]+-arm|macos-(?:15|26|latest))(?P=quote)(?=\s*(?:#|$)))",
               re.I)
           bad = []
           for path in sorted(Path('.github/workflows').glob('*.y*ml')):
