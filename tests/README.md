@@ -80,7 +80,7 @@ ctest --test-dir build --output-on-failure --no-tests=error -R '^(pc98_|PC98_118
 | --- | --- |
 | [Machine and video mapping](machine/pc98/CMakeLists.txt) | `pc98_machine`, `pc98_video_mapping` |
 | [BIOS patches](machine/bios_patch/CMakeLists.txt) | `pc98_bios_patch`, `pc98_bios_patch_sasi_rom` (optional) |
-| [CPU bus](cpu/pc98/CMakeLists.txt), [DMA](dma/pc98/CMakeLists.txt) and [mouse](device/pc98/CMakeLists.txt) | `pc98_cpu_bus`, `pc98_dma`, `pc98_dma_rewrite`, `pc98_mouse` |
+| [CPU bus](cpu/pc98/CMakeLists.txt), [DMA](dma/pc98/CMakeLists.txt) and [mouse](device/pc98/CMakeLists.txt) | `pc98_cpu_bus`, `pc98_dma`, `pc98_mouse` |
 | [Floppy controller](floppy/pc98/CMakeLists.txt), [drive lifecycle](floppy/lifecycle/CMakeLists.txt) and [D88](floppy/d88/CMakeLists.txt) | `pc98_floppy`, `pc98_floppy_dma`, `pc98_vx_external`, `pc98_floppy_lifecycle`, `pc98_d88` |
 | [SASI configuration](config/pc98/CMakeLists.txt), [disks and IDE](disk/pc98/CMakeLists.txt) | `pc98_sasi_config`, `pc98_disk`, `pc98_ide_channels` |
 | [PC-9801-55](scsi/pc98/CMakeLists.txt) and [SC-98II](#wd33c93b-controller-and-sc-98ii-adapter) | `pc98_scsi`, `sc98`, `wd33c93b` |
@@ -117,7 +117,9 @@ ctest --test-dir build/pc98-video --output-on-failure --no-tests=error
 
 | Area | CTest names or prefixes |
 | --- | --- |
-| [x87](cpu/CMakeLists.txt) | `x87_f2xm1_tests`, `x87_underflow_tests`, `x87_8087_status_tests` |
+| [x87](cpu/CMakeLists.txt) | `x87_f2xm1_tests`, `x87_underflow_tests`, `x87_fyl2x_tests`, `x87_8087_status_tests` |
+| [POP SS](cpu/CMakeLists.txt) | `pop_ss_tests` |
+| [CPU](cpu/CMakeLists.txt) | `iretd_real_mode_386_tests`, `iretd_real_mode_2386_tests`, `call_gate_params_tests`, `enter_test`, `enter_xlat_limit_test` |
 | [CPU timing](../src/cpu/tests/CMakeLists.txt) | `timing-regression`, `timing-pairs`, `throughput-control`, `k5-` |
 | [Intel 386EX DMA](chipset/CMakeLists.txt) | `Intel386EX.DMA` |
 | [Memory mapping and threaded access](mem/CMakeLists.txt) | `remap_top_test`, `row_boundary_test`, `phys_read_thread_test`, `phys_write_thread_test`, `written_over_page_test` |
