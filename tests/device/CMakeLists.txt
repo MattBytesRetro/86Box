@@ -194,6 +194,17 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(serial_board_mca_tests
+        serial_board_mca_test.c
+    )
+    target_include_directories(serial_board_mca_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/include
+        ${PROJECT_BINARY_DIR}/src/include
+    )
+    add_test(NAME serial_board_mca COMMAND serial_board_mca_tests)
+endif()
+
+if(BUILD_TESTING)
     add_executable(ibm_pc700_power_tests
         ibm_pc700_power_test.cpp
         ../../src/device/ibm_pc700_power.c
@@ -207,6 +218,32 @@ if(BUILD_TESTING)
 
     include(GoogleTest)
     gtest_discover_tests(ibm_pc700_power_tests)
+endif()
+
+if(BUILD_TESTING)
+    add_executable(nand_tests nand_test.c)
+    target_compile_definitions(nand_tests PRIVATE _FILE_OFFSET_BITS=64 _LARGEFILE64_SOURCE=1)
+    target_include_directories(nand_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/include
+        ${PROJECT_SOURCE_DIR}/src/cpu
+        ${PROJECT_BINARY_DIR}/src/include
+    )
+    target_link_libraries(nand_tests PRIVATE minivhd)
+    add_test(NAME nand COMMAND nand_tests)
+endif()
+
+if(BUILD_TESTING)
+    foreach(DOC_TEST diskonchip)
+        add_executable(${DOC_TEST}_tests ${DOC_TEST}_test.c)
+        target_compile_definitions(${DOC_TEST}_tests PRIVATE _FILE_OFFSET_BITS=64 _LARGEFILE64_SOURCE=1)
+        target_include_directories(${DOC_TEST}_tests PRIVATE
+            ${PROJECT_SOURCE_DIR}/src/include
+            ${PROJECT_SOURCE_DIR}/src/cpu
+            ${PROJECT_BINARY_DIR}/src/include
+        )
+        target_link_libraries(${DOC_TEST}_tests PRIVATE minivhd)
+        add_test(NAME ${DOC_TEST} COMMAND ${DOC_TEST}_tests)
+    endforeach()
 endif()
 
 add_subdirectory(modem)
