@@ -41,7 +41,6 @@ add_executable(86Box
     pci_dummy.c
     pic.c
     pit.c
-    pit_exact.c
     pit_fast.c
     port_6x.c
     port_92.c
@@ -60,6 +59,7 @@ add_executable(86Box
     usb_legacy.c
     usb_msd.c
     device.c
+    device_list.c
     upi42.c
     nvr.c
     nvr_at.c
@@ -97,6 +97,11 @@ endif()
 
 if(DYNAREC)
     add_compile_definitions(USE_DYNAREC)
+endif()
+
+# Keep the PC-9801-27 experimental until we have a verified board ROM.
+if(DEV_BRANCH)
+    add_compile_definitions(USE_PC9801_27)
 endif()
 
 if(DISCORD)
