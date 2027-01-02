@@ -318,6 +318,7 @@ opESCAPE_df_a32(uint32_t fetchdat)
 static int
 opWAIT(UNUSED(uint32_t fetchdat))
 {
+    x87_from_mmx();
     if ((cr0 & 0xa) == 0xa) {
         x86_int(7);
         return 1;
@@ -328,6 +329,7 @@ opWAIT(UNUSED(uint32_t fetchdat))
     } else if (x87_legacy_pending())
         return 1;
 
+    FPU_SYNC();
     CLOCK_CYCLES(4);
     return 0;
 }

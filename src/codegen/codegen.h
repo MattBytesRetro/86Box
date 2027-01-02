@@ -498,6 +498,7 @@ typedef struct codegen_timing_state_t {
     uint32_t regmask_modified;
     int      fpu_latency;
     int      fpu_st_latency[8];
+    uint8_t  mmx_latency[8]; /*The Pentium model's only*/
     /*The K5 model's only; no other model reads or writes these. k5_await
       is -1 for none, CODEGEN_TIMING_K5_HALVES for k5_first, else the index
       of the tag whose prediction it is*/
@@ -620,6 +621,7 @@ extern int codegen_in_recompile;
 
 void codegen_generate_reset(void);
 extern void codegen_fpu_sf_reset(void);
+extern void codegen_mmx_to_x87(struct ir_data_t *ir);
 
 int  codegen_get_instruction_uop(codeblock_t *block, uint32_t pc, int *first_instruction, int *TOP);
 void codegen_get_instruction_entered(int ins, int *fpu_entered, int *fpu_es_check, int *mmx_entered);
